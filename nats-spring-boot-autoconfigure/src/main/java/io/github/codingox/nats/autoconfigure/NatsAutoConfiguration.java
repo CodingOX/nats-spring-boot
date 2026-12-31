@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
+package io.github.codingox.nats.autoconfigure;
+
+import io.github.codingox.nats.connection.NatsConnectionFactory;
+import io.github.codingox.nats.connection.NatsConnectionLifecycle;
+import io.nats.client.Connection;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
+import org.springframework.core.io.ResourceLoader;
+
+/**
+ * NATS 核心自动装配入口。
+ * <p>
+ * 负责绑定 {@link NatsProperties}、装配配置校验器与连接工厂，并严格区分连接所有权：
+ * <ul>
+ *     <li>容器内不存在外部 {@link Connection} Bean 时，由 Starter 创建并托管连接生命周期
+ *     （{@code destroyMethod = ""} 避免 Spring 自动推断绕过优雅 {@code drain}）；</li>
+ *     <li>容器内已存在外部注入的 {@link Connection} Bean 时，Starter 绝不重复创建连接，
+ *     也不在容器停机时对其执行 {@code drain} 或 {@code close}。</li>
+ * </ul>
+ */
+@AutoConfiguration(after = NatsCodecAutoConfiguration.class)
+@ConditionalOnClass(Connection.class)
+@ConditionalOnProperty(prefix = "nats", name = "enabled", havingValue = "true", matchIfMissing = true)
+@EnableConfigurationProperties(NatsProperties.class)
+public class NatsAutoConfiguration {
+
+    @Bean
+    @ConditionalOnMissingBean
+    public NatsPropertiesValidator natsPropertiesValidator() {
+        return new NatsPropertiesValidator();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public NatsConnectionFactory natsConnectionFactory(
+            NatsProperties properties,
+            NatsPropertiesValidator validator,
+            Environment environment,
+            ResourceLoader resourceLoader,
+            ObjectProvider<NatsConnectionOptionsCustomizer> customizersProvider) {
+        return new NatsConnectionFactory(
+                properties,
+                validator,
+                environment,
+                resourceLoader,
+                customizersProvider.orderedStream().toList());
+    }
+
+    /**
+     * 仅在容器缺少外部 {@link Connection} Bean 时激活，保证 Starter 只拥有并关闭自己创建的连接。
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnMissingBean(Connection.class)
+    static class StarterManagedConnectionConfiguration {
+
+        @Bean(destroyMethod = "")
+        Connection natsConnection(NatsConnectionFactory connectionFactory) {
+            return connectionFactory.createConnection();
+        }
+
+        @Bean
+        NatsConnectionLifecycle natsConnectionLifecycle(Connection natsConnection, NatsProperties properties) {
+            return new NatsConnectionLifecycle(
+                    natsConnection,
+                    properties.getShutdown().getDrainTimeout(),
+                    true);
+        }
+    }
+}
