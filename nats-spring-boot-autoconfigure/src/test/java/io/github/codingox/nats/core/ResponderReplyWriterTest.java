@@ -138,6 +138,27 @@ class ResponderReplyWriterTest {
                 .isEqualTo("Internal error");
     }
 
+    @Test
+    void shouldRestoreDefaultContentTypeWhenExtraHeadersContainsEmptyContentTypeList() throws Exception {
+        Connection conn = mock(Connection.class);
+        Headers extra = new Headers();
+        // 通过反射注入空值列表模拟自定义 Headers 含 Content-Type: [] 边界
+        java.lang.reflect.Field valuesField = Headers.class.getDeclaredField("valuesMap");
+        valuesField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, List<String>> map = (java.util.Map<String, List<String>>) valuesField.get(extra);
+        map.put(ResponderError.HEADER_CONTENT_TYPE, List.of());
+
+        ResponderReplyWriter writer = new ResponderReplyWriter(
+                conn, codec, (s, m, c) -> new ResponderError("BIZ_ERR", "失败", extra));
+        writer.writeError("orders.x", mock(Message.class), "_INBOX.ct", new RuntimeException("boom"));
+
+        ArgumentCaptor<Headers> headersCaptor = ArgumentCaptor.forClass(Headers.class);
+        verify(conn).publish(eq("_INBOX.ct"), headersCaptor.capture(), any(byte[].class));
+        assertThat(headersCaptor.getValue().getFirst(ResponderError.HEADER_CONTENT_TYPE))
+                .isEqualTo(ResponderError.ERROR_CONTENT_TYPE);
+    }
+
     private static void assertFallbackReply(Connection conn, String replyTo) {
         ArgumentCaptor<Headers> headersCaptor = ArgumentCaptor.forClass(Headers.class);
         ArgumentCaptor<byte[]> bodyCaptor = ArgumentCaptor.forClass(byte[].class);

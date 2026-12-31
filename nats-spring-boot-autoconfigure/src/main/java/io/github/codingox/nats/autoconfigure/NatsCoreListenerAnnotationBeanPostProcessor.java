@@ -4,6 +4,8 @@
 package io.github.codingox.nats.autoconfigure;
 
 import java.lang.reflect.Method;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -352,12 +354,7 @@ public class NatsCoreListenerAnnotationBeanPostProcessor
         Object evaluated = resolveExpression(raw, "concurrency", label);
         int value;
         if (evaluated instanceof Number number) {
-            double d = number.doubleValue();
-            if (!Double.isFinite(d) || Math.rint(d) != d) {
-                throw new NatsConfigurationException(
-                        label + " concurrency must be a positive integer, got: " + evaluated);
-            }
-            value = number.intValue();
+            value = toPositiveIntExact(number, label);
         } else if (evaluated instanceof String str) {
             if (!StringUtils.hasText(str)) {
                 return defaultConcurrency;
@@ -379,6 +376,44 @@ public class NatsCoreListenerAnnotationBeanPostProcessor
                     label + " concurrency must be >= 1, got: " + value);
         }
         return value;
+    }
+
+    private static int toPositiveIntExact(Number number, String label) {
+        try {
+            if (number instanceof BigInteger bigInteger) {
+                if (bigInteger.signum() <= 0 || bigInteger.compareTo(BigInteger.valueOf(Integer.MAX_VALUE)) > 0) {
+                    throw new NatsConfigurationException(
+                            label + " concurrency must be an integer in [1, " + Integer.MAX_VALUE + "], got: " + number);
+                }
+                return bigInteger.intValueExact();
+            }
+            if (number instanceof BigDecimal bigDecimal) {
+                BigDecimal stripped = bigDecimal.stripTrailingZeros();
+                if (stripped.scale() > 0) {
+                    throw new NatsConfigurationException(
+                            label + " concurrency must be a positive integer, got: " + number);
+                }
+                return stripped.intValueExact();
+            }
+            if (number instanceof Long || number instanceof Integer
+                    || number instanceof Short || number instanceof Byte) {
+                long longVal = number.longValue();
+                if (longVal < 1 || longVal > Integer.MAX_VALUE) {
+                    throw new NatsConfigurationException(
+                            label + " concurrency must be an integer in [1, " + Integer.MAX_VALUE + "], got: " + number);
+                }
+                return (int) longVal;
+            }
+            double d = number.doubleValue();
+            if (!Double.isFinite(d) || Math.rint(d) != d || d < 1.0 || d > Integer.MAX_VALUE) {
+                throw new NatsConfigurationException(
+                        label + " concurrency must be an integer in [1, " + Integer.MAX_VALUE + "], got: " + number);
+            }
+            return (int) d;
+        } catch (ArithmeticException ex) {
+            throw new NatsConfigurationException(
+                    label + " concurrency must be an integer in [1, " + Integer.MAX_VALUE + "], got: " + number, ex);
+        }
     }
 
     private boolean resolveAutoStartup(String raw, String label) {
@@ -413,13 +448,13 @@ public class NatsCoreListenerAnnotationBeanPostProcessor
             CandidateMethod candidate,
             Map<String, Integer> generatedIdSeq,
             String label) {
+        // 空串（含 ${my.id:} 空默认值）允许回退自动生成 ID；纯空白字符（无论字面量或 SpEL 结果）统一 Fail-Fast
         if (!raw.isEmpty()) {
-            // 非空字面量但全为空白（且不含占位符/SpEL），立即 Fail-Fast
-            if (!StringUtils.hasText(raw) && !raw.contains("${") && !raw.contains("#{")) {
-                throw new NatsConfigurationException(label + " id must not be blank");
-            }
             String resolved = resolveToString(raw, "id", label);
-            if (StringUtils.hasText(resolved)) {
+            if (!resolved.isEmpty()) {
+                if (!StringUtils.hasText(resolved)) {
+                    throw new NatsConfigurationException(label + " id must not be blank");
+                }
                 return resolved.trim();
             }
         }

@@ -126,6 +126,27 @@ class DefaultNatsListenerEndpointRegistryTest {
         registry.destroy();
     }
 
+    @Test
+    void shouldRejectStartAndRegisterAfterDestroy() {
+        DefaultNatsListenerEndpointRegistry registry = new DefaultNatsListenerEndpointRegistry(Duration.ofSeconds(5));
+        registry.registerContainer(new StubContainer("c1", true));
+        registry.start();
+        registry.destroy();
+
+        assertThatThrownBy(() -> registry.start("c1"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("destroyed");
+        assertThatThrownBy(registry::start)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("destroyed");
+        assertThatThrownBy(registry::startAll)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("destroyed");
+        assertThatThrownBy(() -> registry.registerContainer(new StubContainer("c2", true)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("destroyed");
+    }
+
     private static ManagedListenerContainer createBarrierContainer(
             String id,
             CountDownLatch bothStopping,

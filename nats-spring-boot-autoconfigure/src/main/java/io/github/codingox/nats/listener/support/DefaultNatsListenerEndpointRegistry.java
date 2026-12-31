@@ -76,6 +76,7 @@ public class DefaultNatsListenerEndpointRegistry
      * 注册托管监听容器；若 {@code id} 重复则立即 Fail-Fast。
      */
     public void registerContainer(ManagedListenerContainer container) {
+        ensureNotDestroyed();
         Objects.requireNonNull(container, "container must not be null");
         String id = container.getId();
         if (!StringUtils.hasText(id)) {
@@ -122,19 +123,19 @@ public class DefaultNatsListenerEndpointRegistry
 
     @Override
     public void start(String id) {
+        ensureNotDestroyed();
         requireContainer(id).start();
     }
 
     @Override
     public void stop(String id) {
-        ManagedListenerContainer container = requireContainer(id);
-        if (container.isRunning()) {
-            container.stop(stopTimeout);
-        }
+        // 直接委托容器处理幂等与并发 STOPPING 等待，避免跳过正在停机排水的容器
+        requireContainer(id).stop(stopTimeout);
     }
 
     @Override
     public void start() {
+        ensureNotDestroyed();
         List<ManagedListenerContainer> autoStartContainers = new ArrayList<>();
         registryLock.lock();
         try {
@@ -153,6 +154,7 @@ public class DefaultNatsListenerEndpointRegistry
 
     @Override
     public void startAll() {
+        ensureNotDestroyed();
         List<ManagedListenerContainer> snapshot = snapshotContainers();
         for (ManagedListenerContainer container : snapshot) {
             container.start();
@@ -230,6 +232,12 @@ public class DefaultNatsListenerEndpointRegistry
         if (destroyed.compareAndSet(false, true)) {
             stopAll();
             sharedTimer.shutdownNow();
+        }
+    }
+
+    private void ensureNotDestroyed() {
+        if (destroyed.get()) {
+            throw new IllegalStateException("NATS listener endpoint registry has been destroyed");
         }
     }
 

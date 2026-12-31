@@ -111,14 +111,15 @@ public class ResponderReplyWriter {
                 if (ResponderError.HEADER_ERROR_CODE.equalsIgnoreCase(key)) {
                     continue;
                 }
-                if (ResponderError.HEADER_CONTENT_TYPE.equalsIgnoreCase(key)) {
-                    hasContentType = true;
-                }
+                boolean isContentType = ResponderError.HEADER_CONTENT_TYPE.equalsIgnoreCase(key);
                 List<String> values = entry.getValue();
                 if (values != null) {
                     for (String value : values) {
                         validateHeaderValue(key, value);
                         headers.add(key, value);
+                        if (isContentType) {
+                            hasContentType = true;
+                        }
                     }
                 }
             }

@@ -191,6 +191,14 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
                     + (queueGroup != null ? ", queueGroup=" + queueGroup : "")
                     + ", concurrency=" + concurrency + ", maxPendingTasks=" + maxPendingTasks + "]");
         } catch (RuntimeException ex) {
+            Dispatcher createdDispatcher = session.dispatcher;
+            if (createdDispatcher != null) {
+                try {
+                    connection.closeDispatcher(createdDispatcher);
+                } catch (RuntimeException closeEx) {
+                    log.warn("启动失败后清理 Core NATS Dispatcher 异常 [id=" + id + "]", closeEx);
+                }
+            }
             lifecycleLock.lock();
             try {
                 session.accepting.set(false);
@@ -198,6 +206,7 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
                     this.activeSession = null;
                 }
                 this.state = State.STOPPED;
+                idleCondition.signalAll();
             } finally {
                 lifecycleLock.unlock();
             }
@@ -211,11 +220,37 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
         Duration effectiveTimeout = (timeout != null && !timeout.isZero() && !timeout.isNegative())
                 ? timeout
                 : defaultStopTimeout;
+        long deadlineNanos = System.nanoTime() + effectiveTimeout.toNanos();
 
         Session session;
         lifecycleLock.lock();
         try {
-            if (state != State.RUNNING || activeSession == null) {
+            if (state == State.STOPPED) {
+                return;
+            }
+            // 并发调用 stop() 且正处于 STOPPING 时，阻塞等待停机完成（受 effectiveTimeout 约束）
+            if (state == State.STOPPING) {
+                boolean interrupted = false;
+                while (state == State.STOPPING) {
+                    long remainingNanos = deadlineNanos - System.nanoTime();
+                    if (remainingNanos <= 0) {
+                        break;
+                    }
+                    try {
+                        idleCondition.awaitNanos(remainingNanos);
+                    } catch (InterruptedException ex) {
+                        interrupted = true;
+                        break;
+                    }
+                }
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                return;
+            }
+            if (activeSession == null) {
+                state = State.STOPPED;
+                idleCondition.signalAll();
                 return;
             }
             state = State.STOPPING;
@@ -240,7 +275,6 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
             drainPendingQueue(session);
 
             // 3) 在宽限期内等待全部在途同步/异步任务完成并回包
-            long deadlineNanos = System.nanoTime() + effectiveTimeout.toNanos();
             boolean interrupted = false;
             lifecycleLock.lock();
             try {
@@ -371,18 +405,14 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
             session.activeExecutions.add(execution);
             session.inFlightCount.incrementAndGet();
             if (!session.accepting.get()) {
-                if (execution.rollbackBeforeSubmit()) {
-                    rejectQueuedMessageOnShutdown(next);
-                }
+                execution.rollbackBeforeSubmit(next);
                 return;
             }
             try {
                 session.executor.execute(execution::run);
             } catch (RejectedExecutionException ex) {
                 if (!session.accepting.get()) {
-                    if (execution.rollbackBeforeSubmit()) {
-                        rejectQueuedMessageOnShutdown(next);
-                    }
+                    execution.rollbackBeforeSubmit(next);
                     return;
                 }
                 execution.settleFailure(ex);
@@ -489,17 +519,29 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
 
             if (future != null) {
                 this.asyncFuture = future;
-                // 若注册超时前已完成或已停机中止，避免无意义挂载定时任务
+                // 若注册超时前已完成或已停机中止，仅在未完成时取消，避免无意义的 cancel 调用
                 if (settled.get()) {
-                    cancelledByContainer.set(true);
-                    future.cancel(true);
+                    if (!future.isDone()) {
+                        cancelledByContainer.set(true);
+                        future.cancel(true);
+                    }
                     return;
                 }
                 if (asyncTimeout != null) {
-                    ScheduledFuture<?> scheduled = timeoutScheduler.schedule(
-                            this::onAsyncTimeout,
-                            asyncTimeout.toNanos(),
-                            TimeUnit.NANOSECONDS);
+                    ScheduledFuture<?> scheduled;
+                    try {
+                        scheduled = timeoutScheduler.schedule(
+                                this::onAsyncTimeout,
+                                asyncTimeout.toNanos(),
+                                TimeUnit.NANOSECONDS);
+                    } catch (Throwable scheduleEx) {
+                        if (!future.isDone()) {
+                            cancelledByContainer.set(true);
+                            future.cancel(true);
+                        }
+                        settleFailure(scheduleEx);
+                        return;
+                    }
                     this.timeoutFuture = scheduled;
                     // 再次检查防竞态：如果定时器挂上之前任务已结算，立即取消定时器
                     if (settled.get()) {
@@ -513,17 +555,29 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
             if (!settled.compareAndSet(false, true)) {
                 return;
             }
-            CompletableFuture<?> future = this.asyncFuture;
-            if (future != null) {
-                cancelledByContainer.set(true);
-                future.cancel(true);
-            }
-            TimeoutException timeoutEx = new TimeoutException(
-                    "Async Core listener timed out after " + asyncTimeout + " [id=" + id + "]");
-            log.warn("Core NATS 异步任务超时，已撤销回包资格并释放并发许可 [id=" + id
-                    + ", subject=" + message.getSubject()
-                    + ", asyncTimeout=" + asyncTimeout + "]");
+            // 仅在共享定时器线程做原子抢占并卸载至虚拟线程，防止慢回调或 publish I/O 饥饿全局定时调度
             try {
+                Thread.ofVirtual()
+                        .name("nats-timeout-" + id)
+                        .start(this::completeAsyncTimeout);
+            } catch (Throwable ex) {
+                log.warn("派发异步超时处理虚拟线程失败，回退当前线程完成结算 [id=" + id + "]", ex);
+                completeAsyncTimeout();
+            }
+        }
+
+        private void completeAsyncTimeout() {
+            try {
+                CompletableFuture<?> future = this.asyncFuture;
+                if (future != null && !future.isDone()) {
+                    cancelledByContainer.set(true);
+                    future.cancel(true);
+                }
+                TimeoutException timeoutEx = new TimeoutException(
+                        "Async Core listener timed out after " + asyncTimeout + " [id=" + id + "]");
+                log.warn("Core NATS 异步任务超时，已撤销回包资格并释放并发许可 [id=" + id
+                        + ", subject=" + message.getSubject()
+                        + ", asyncTimeout=" + asyncTimeout + "]");
                 if (isResponder()) {
                     replyWriter.writeError(message.getSubject(), message, message.getReplyTo(), timeoutEx);
                 }
@@ -532,12 +586,16 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
             }
         }
 
-        private boolean rollbackBeforeSubmit() {
+        private void rollbackBeforeSubmit(Message next) {
             if (!settled.compareAndSet(false, true)) {
-                return false;
+                return;
             }
-            releaseSlot();
-            return true;
+            // 先回包 SERVICE_UNAVAILABLE 再释放计数，保证 stop() 返回前已发出停机拒绝响应
+            try {
+                rejectQueuedMessageOnShutdown(next);
+            } finally {
+                releaseSlot();
+            }
         }
 
         private boolean abortOnShutdown() {

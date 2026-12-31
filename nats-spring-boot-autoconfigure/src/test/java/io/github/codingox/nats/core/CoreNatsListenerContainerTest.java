@@ -409,6 +409,282 @@ class CoreNatsListenerContainerTest {
         }
     }
 
+    @Test
+    void shouldSettleAndReleaseSlotWhenTimeoutSchedulerAlreadyShutdown() throws Exception {
+        ScheduledExecutorService deadTimer = Executors.newSingleThreadScheduledExecutor();
+        deadTimer.shutdownNow();
+
+        class AsyncHandler {
+            CompletableFuture<String> handle(String req) {
+                return new CompletableFuture<>();
+            }
+        }
+        AsyncHandler handler = new AsyncHandler();
+        NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                handler, findMethod(AsyncHandler.class, "handle"), AsyncHandler.class,
+                ListenerInvocationMode.CORE_RESPONDER, codec, s -> s);
+        ResponderReplyWriter replyWriter = new ResponderReplyWriter(
+                connection, codec, new DefaultResponderErrorHandler(false));
+
+        CoreNatsListenerContainer container = new CoreNatsListenerContainer(
+                "dead-timer", "rpc.deadtimer", null, ListenerInvocationMode.CORE_RESPONDER,
+                true, 1, 4, Duration.ofMillis(100), Duration.ofSeconds(2),
+                connection, invoker, replyWriter, deadTimer);
+        container.start();
+
+        handlerRef.get().onMessage(mockMessage("rpc.deadtimer", "_INBOX.dt", "x"));
+
+        // 即使调度器已关闭，仍应回包 INTERNAL_ERROR 且 stop() 毫秒级返回（不泄漏许可）
+        ArgumentCaptor<Headers> errHeaders = ArgumentCaptor.forClass(Headers.class);
+        org.mockito.Mockito.verify(connection, org.mockito.Mockito.timeout(1000))
+                .publish(eq("_INBOX.dt"), errHeaders.capture(), any(byte[].class));
+        assertThat(errHeaders.getValue().getFirst(ResponderError.HEADER_ERROR_CODE))
+                .isEqualTo(ResponderError.CODE_INTERNAL_ERROR);
+
+        long start = System.nanoTime();
+        container.stop(Duration.ofSeconds(2));
+        assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isLessThan(500);
+    }
+
+    @Test
+    void shouldCloseCreatedDispatcherWhenSubscribeFailsAndAllowRestart() {
+        org.mockito.Mockito.doThrow(new IllegalStateException("subscribe denied"))
+                .doReturn(dispatcher)
+                .when(dispatcher).subscribe("rpc.subfail");
+
+        class Handler {
+            String handle(String req) {
+                return req;
+            }
+        }
+        Handler handler = new Handler();
+        NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                handler, findMethod(Handler.class, "handle"), Handler.class,
+                ListenerInvocationMode.CORE_RESPONDER, codec, s -> s);
+        ResponderReplyWriter replyWriter = new ResponderReplyWriter(
+                connection, codec, new DefaultResponderErrorHandler(false));
+
+        CoreNatsListenerContainer container = new CoreNatsListenerContainer(
+                "sub-fail", "rpc.subfail", null, ListenerInvocationMode.CORE_RESPONDER,
+                true, 1, 4, null, Duration.ofSeconds(2),
+                connection, invoker, replyWriter, timer);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(container::start)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("subscribe denied");
+        verify(connection).closeDispatcher(dispatcher);
+        assertThat(container.isRunning()).isFalse();
+
+        container.start();
+        assertThat(container.isRunning()).isTrue();
+        container.stop(Duration.ofSeconds(1));
+    }
+
+    @Test
+    void shouldNotStarveOtherContainerTimeoutWhenOneErrorHandlerBlocks() throws Exception {
+        Connection connA = mock(Connection.class);
+        Dispatcher dispA = mock(Dispatcher.class);
+        AtomicReference<MessageHandler> handlerA = new AtomicReference<>();
+        when(connA.createDispatcher(any(MessageHandler.class))).thenAnswer(inv -> {
+            handlerA.set(inv.getArgument(0));
+            return dispA;
+        });
+
+        Connection connB = mock(Connection.class);
+        Dispatcher dispB = mock(Dispatcher.class);
+        AtomicReference<MessageHandler> handlerB = new AtomicReference<>();
+        when(connB.createDispatcher(any(MessageHandler.class))).thenAnswer(inv -> {
+            handlerB.set(inv.getArgument(0));
+            return dispB;
+        });
+
+        CountDownLatch slowHandlerEntered = new CountDownLatch(1);
+        CountDownLatch fastTimedOut = new CountDownLatch(1);
+        ResponderErrorHandler slowErrorHandler = (s, m, c) -> {
+            slowHandlerEntered.countDown();
+            try {
+                Thread.sleep(350);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+            return ResponderError.of(ResponderError.CODE_INTERNAL_ERROR, "slow");
+        };
+        ResponderErrorHandler fastErrorHandler = (s, m, c) -> {
+            fastTimedOut.countDown();
+            return ResponderError.of(ResponderError.CODE_INTERNAL_ERROR, "fast");
+        };
+
+        class HangAsync {
+            CompletableFuture<String> handle(String req) {
+                return new CompletableFuture<>();
+            }
+        }
+        HangAsync hang = new HangAsync();
+        NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                hang, findMethod(HangAsync.class, "handle"), HangAsync.class,
+                ListenerInvocationMode.CORE_RESPONDER, codec, s -> s);
+
+        CoreNatsListenerContainer containerA = new CoreNatsListenerContainer(
+                "slow-timeout", "rpc.slow", null, ListenerInvocationMode.CORE_RESPONDER,
+                true, 1, 4, Duration.ofMillis(40), Duration.ofSeconds(2),
+                connA, invoker, new ResponderReplyWriter(connA, codec, slowErrorHandler), timer);
+        CoreNatsListenerContainer containerB = new CoreNatsListenerContainer(
+                "fast-timeout", "rpc.fast", null, ListenerInvocationMode.CORE_RESPONDER,
+                true, 1, 4, Duration.ofMillis(80), Duration.ofSeconds(2),
+                connB, invoker, new ResponderReplyWriter(connB, codec, fastErrorHandler), timer);
+
+        containerA.start();
+        containerB.start();
+
+        handlerA.get().onMessage(mockMessage("rpc.slow", "_INBOX.a", "a"));
+        assertThat(slowHandlerEntered.await(1, TimeUnit.SECONDS)).isTrue();
+        handlerB.get().onMessage(mockMessage("rpc.fast", "_INBOX.b", "b"));
+
+        // 若定时器线程被 slowErrorHandler 阻塞 350ms，fastTimedOut 在 220ms 内绝不可能完成
+        assertThat(fastTimedOut.await(220, TimeUnit.MILLISECONDS)).isTrue();
+
+        containerA.stop(Duration.ofSeconds(2));
+        containerB.stop(Duration.ofSeconds(2));
+    }
+
+    @Test
+    void shouldWaitForConcurrentStoppingCallToFinish() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+
+        class SlowHandler {
+            String handle(String req) throws InterruptedException {
+                started.countDown();
+                release.await(2, TimeUnit.SECONDS);
+                return "done";
+            }
+        }
+        SlowHandler h = new SlowHandler();
+        NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                h, findMethod(SlowHandler.class, "handle"), SlowHandler.class,
+                ListenerInvocationMode.CORE_RESPONDER, codec, s -> s);
+        ResponderReplyWriter replyWriter = new ResponderReplyWriter(
+                connection, codec, new DefaultResponderErrorHandler(false));
+
+        CoreNatsListenerContainer container = new CoreNatsListenerContainer(
+                "concurrent-stop", "rpc.cstop", null, ListenerInvocationMode.CORE_RESPONDER,
+                true, 1, 4, null, Duration.ofSeconds(2),
+                connection, invoker, replyWriter, timer);
+        container.start();
+
+        handlerRef.get().onMessage(mockMessage("rpc.cstop", "_INBOX.cs", "go"));
+        assertThat(started.await(1, TimeUnit.SECONDS)).isTrue();
+
+        CountDownLatch firstFinished = new CountDownLatch(1);
+        CountDownLatch secondFinished = new CountDownLatch(1);
+        Thread.ofVirtual().start(() -> {
+            container.stop(Duration.ofSeconds(2));
+            firstFinished.countDown();
+        });
+        // 等待第一个 stop 进入 STOPPING 状态
+        Thread.sleep(60);
+        Thread.ofVirtual().start(() -> {
+            container.stop(Duration.ofSeconds(2));
+            secondFinished.countDown();
+        });
+
+        // 业务尚未释放时，第二个并发 stop 也必须阻塞等待
+        assertThat(secondFinished.await(100, TimeUnit.MILLISECONDS)).isFalse();
+        release.countDown();
+        assertThat(firstFinished.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(secondFinished.await(2, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    void shouldUnwrapAsyncResponderErrorFallbackOnEncodeFailureAndTimeoutListenerWithoutReply() throws Exception {
+        // 1) 异步 @NatsResponder 抛出 CompletionException(IllegalArgumentException) 应解包并映射 INVALID_REQUEST
+        class AsyncBadArgHandler {
+            CompletableFuture<String> handle(String req) {
+                return CompletableFuture.failedFuture(
+                        new java.util.concurrent.CompletionException(new IllegalArgumentException("bad param")));
+            }
+        }
+        AsyncBadArgHandler badArgHandler = new AsyncBadArgHandler();
+        NatsListenerMethodInvoker badArgInvoker = new NatsListenerMethodInvoker(
+                badArgHandler, findMethod(AsyncBadArgHandler.class, "handle"), AsyncBadArgHandler.class,
+                ListenerInvocationMode.CORE_RESPONDER, codec, s -> s);
+        CoreNatsListenerContainer badArgContainer = new CoreNatsListenerContainer(
+                "async-badarg", "rpc.badarg", null, ListenerInvocationMode.CORE_RESPONDER,
+                true, 1, 4, null, Duration.ofSeconds(2),
+                connection, badArgInvoker, new ResponderReplyWriter(connection, codec, new DefaultResponderErrorHandler(false)), timer);
+        badArgContainer.start();
+        handlerRef.get().onMessage(mockMessage("rpc.badarg", "_INBOX.ba", "x"));
+        ArgumentCaptor<Headers> baHeaders = ArgumentCaptor.forClass(Headers.class);
+        org.mockito.Mockito.verify(connection, org.mockito.Mockito.timeout(1000))
+                .publish(eq("_INBOX.ba"), baHeaders.capture(), any(byte[].class));
+        assertThat(baHeaders.getValue().getFirst(ResponderError.HEADER_ERROR_CODE))
+                .isEqualTo(ResponderError.CODE_INVALID_REQUEST);
+        badArgContainer.stop(Duration.ofSeconds(1));
+
+        // 2) @NatsResponder 返回值编码失败应降级走 writeError
+        NatsMessageCodec failingEncodeCodec = new NatsMessageCodec() {
+            @Override
+            public byte[] encode(Object payload) {
+                throw new io.github.codingox.nats.exception.NatsSerializationException("encode boom");
+            }
+
+            @Override
+            public Object decode(byte[] data, org.springframework.core.ResolvableType targetType) {
+                return new String(data, StandardCharsets.UTF_8);
+            }
+        };
+        class EncodeFailHandler {
+            Object handle(String req) {
+                return new Object();
+            }
+        }
+        EncodeFailHandler encodeFailHandler = new EncodeFailHandler();
+        NatsListenerMethodInvoker encodeFailInvoker = new NatsListenerMethodInvoker(
+                encodeFailHandler, findMethod(EncodeFailHandler.class, "handle"), EncodeFailHandler.class,
+                ListenerInvocationMode.CORE_RESPONDER, failingEncodeCodec, s -> s);
+        CoreNatsListenerContainer encodeFailContainer = new CoreNatsListenerContainer(
+                "encode-fail", "rpc.encfail", null, ListenerInvocationMode.CORE_RESPONDER,
+                true, 1, 4, null, Duration.ofSeconds(2),
+                connection, encodeFailInvoker,
+                new ResponderReplyWriter(connection, failingEncodeCodec, new DefaultResponderErrorHandler(false)), timer);
+        encodeFailContainer.start();
+        handlerRef.get().onMessage(mockMessage("rpc.encfail", "_INBOX.ef", "x"));
+        ArgumentCaptor<Headers> efHeaders = ArgumentCaptor.forClass(Headers.class);
+        org.mockito.Mockito.verify(connection, org.mockito.Mockito.timeout(1000))
+                .publish(eq("_INBOX.ef"), efHeaders.capture(), any(byte[].class));
+        assertThat(efHeaders.getValue().getFirst(ResponderError.HEADER_ERROR_CODE))
+                .isEqualTo(ResponderError.CODE_INVALID_REQUEST);
+        encodeFailContainer.stop(Duration.ofSeconds(1));
+
+        // 3) @NatsListener（非 Responder）触发 asyncTimeout 应释放许可让下一条消息继续执行且不回包
+        AtomicInteger listenerCalls = new AtomicInteger();
+        CountDownLatch secondListenerDone = new CountDownLatch(1);
+        class AsyncListenerHandler {
+            CompletableFuture<Void> onEvent(String req) {
+                if (listenerCalls.incrementAndGet() == 1) {
+                    return new CompletableFuture<>();
+                }
+                secondListenerDone.countDown();
+                return CompletableFuture.completedFuture(null);
+            }
+        }
+        AsyncListenerHandler listenerHandler = new AsyncListenerHandler();
+        NatsListenerMethodInvoker listenerInvoker = new NatsListenerMethodInvoker(
+                listenerHandler, findMethod(AsyncListenerHandler.class, "onEvent"), AsyncListenerHandler.class,
+                ListenerInvocationMode.CORE_LISTENER, codec, s -> s);
+        CoreNatsListenerContainer listenerContainer = new CoreNatsListenerContainer(
+                "async-listener-to", "evt.timeout", null, ListenerInvocationMode.CORE_LISTENER,
+                true, 1, 4, Duration.ofMillis(80), Duration.ofSeconds(2),
+                connection, listenerInvoker, null, timer);
+        listenerContainer.start();
+        handlerRef.get().onMessage(mockMessage("evt.timeout", "_INBOX.shouldNotReply", "first"));
+        handlerRef.get().onMessage(mockMessage("evt.timeout", null, "second"));
+        assertThat(secondListenerDone.await(2, TimeUnit.SECONDS)).isTrue();
+        verify(connection, never()).publish(eq("_INBOX.shouldNotReply"), any(Headers.class), any(byte[].class));
+        verify(connection, never()).publish(eq("_INBOX.shouldNotReply"), any(byte[].class));
+        listenerContainer.stop(Duration.ofSeconds(1));
+    }
+
     private static Message mockMessage(String subject, String replyTo, String payload) {
         Message msg = mock(Message.class);
         when(msg.getSubject()).thenReturn(subject);

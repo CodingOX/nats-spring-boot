@@ -9,6 +9,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.codingox.nats.annotation.JetStreamListener;
+import io.github.codingox.nats.annotation.NatsHeader;
 import io.github.codingox.nats.annotation.NatsListener;
 import io.github.codingox.nats.annotation.NatsResponder;
 import io.github.codingox.nats.core.DefaultResponderErrorHandler;
@@ -116,6 +117,17 @@ class NatsCoreListenerAutoConfigurationTest {
                             .isInstanceOf(NatsConfigurationException.class)
                             .hasMessageContaining("multiple NATS listener annotations");
                 });
+
+        contextRunner
+                .withPropertyValues("spring.application.name=test-svc")
+                .withBean("externalConnection", Connection.class, () -> conn, bd -> bd.setDestroyMethodName(""))
+                .withBean("badRespAndJs", ResponderAndJetStreamAnnotationBean.class)
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .isInstanceOf(NatsConfigurationException.class)
+                            .hasMessageContaining("multiple NATS listener annotations");
+                });
     }
 
     @Test
@@ -151,7 +163,43 @@ class NatsCoreListenerAutoConfigurationTest {
         assertStartupConfigError(conn, InvalidSubjectBean.class, "subject");
         assertStartupConfigError(conn, InvalidQueueGroupBean.class, "queueGroup");
         assertStartupConfigError(conn, InvalidConcurrencyBean.class, "concurrency");
+        assertStartupConfigError(conn, OverflowConcurrencyBean.class, "concurrency");
+        assertStartupConfigError(conn, OverflowWrappedConcurrencyBean.class, "concurrency");
         assertStartupConfigError(conn, InvalidAutoStartupBean.class, "autoStartup");
+        assertStartupConfigError(conn, BlankLiteralIdBean.class, "id");
+        assertStartupConfigError(conn, BlankSpelIdBean.class, "id");
+    }
+
+    @Test
+    void shouldFallbackEmptyPlaceholderIdAndResolveHeaderPlaceholder() {
+        Connection conn = mockConnection();
+        java.util.concurrent.atomic.AtomicReference<MessageHandler> handlerRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Dispatcher dispatcher = mock(Dispatcher.class);
+        when(conn.createDispatcher(any(MessageHandler.class))).thenAnswer(inv -> {
+            handlerRef.set(inv.getArgument(0));
+            return dispatcher;
+        });
+        HeaderPlaceholderBean bean = new HeaderPlaceholderBean();
+
+        contextRunner
+                .withPropertyValues(
+                        "spring.application.name=hdr-svc",
+                        "demo.header-name=X-Custom-Tenant")
+                .withBean("externalConnection", Connection.class, () -> conn, bd -> bd.setDestroyMethodName(""))
+                .withBean("hdrBean", HeaderPlaceholderBean.class, () -> bean)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    NatsListenerEndpointRegistry registry = context.getBean(NatsListenerEndpointRegistry.class);
+                    assertThat(registry.getListenerIds()).containsExactly("hdrBean#onMsg");
+                    io.nats.client.Message msg = mock(io.nats.client.Message.class);
+                    when(msg.getSubject()).thenReturn("hdr.test");
+                    when(msg.getData()).thenReturn(new byte[0]);
+                    when(msg.getHeaders()).thenReturn(new io.nats.client.impl.Headers().add("X-Custom-Tenant", "acme"));
+                    handlerRef.get().onMessage(msg);
+                    assertThat(bean.done.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                    assertThat(bean.captured).isEqualTo("acme");
+                });
     }
 
     @Test
@@ -230,6 +278,13 @@ class NatsCoreListenerAutoConfigurationTest {
         }
     }
 
+    static class ResponderAndJetStreamAnnotationBean {
+        @NatsResponder(subject = "a.b")
+        @JetStreamListener(subject = "a.b")
+        void bad(String body) {
+        }
+    }
+
     static class DuplicateIdBean {
         @NatsListener(id = "same-id", subject = "dup.one")
         void one(String body) {
@@ -262,6 +317,41 @@ class NatsCoreListenerAutoConfigurationTest {
     static class InvalidConcurrencyBean {
         @NatsListener(subject = "ok.subject", concurrency = "0")
         void bad(String body) {
+        }
+    }
+
+    static class OverflowConcurrencyBean {
+        @NatsListener(subject = "ok.subject", concurrency = "#{3000000000L}")
+        void bad(String body) {
+        }
+    }
+
+    static class OverflowWrappedConcurrencyBean {
+        @NatsListener(subject = "ok.subject", concurrency = "#{4294967297L}")
+        void bad(String body) {
+        }
+    }
+
+    static class BlankLiteralIdBean {
+        @NatsListener(id = "   ", subject = "ok.subject")
+        void bad(String body) {
+        }
+    }
+
+    static class BlankSpelIdBean {
+        @NatsListener(id = "#{'   '}", subject = "ok.subject")
+        void bad(String body) {
+        }
+    }
+
+    static class HeaderPlaceholderBean {
+        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        volatile String captured;
+
+        @NatsListener(id = "${missing.listener.id:}", subject = "hdr.test")
+        void onMsg(@NatsHeader("${demo.header-name:X-Default}") String tenant) {
+            this.captured = tenant;
+            done.countDown();
         }
     }
 
