@@ -242,6 +242,11 @@ public class NatsJetStreamListenerAnnotationBeanPostProcessor
                         binding.durable(),
                         binding.consumerInfo().getConsumerConfiguration());
             }
+            JetStreamListenerContainer.validateConsumerFetchExpires(
+                    id,
+                    binding.stream(),
+                    binding.durable(),
+                    binding.consumerInfo().getConsumerConfiguration());
 
             // 每个容器持有独立的 PullFetchSource，避免跨监听器共享缓存抖动、相互 invalidate() 与锁争用
             PullFetchSource pullFetchSource = new PullFetchSource.JnatsPullFetchSource(jetStream);

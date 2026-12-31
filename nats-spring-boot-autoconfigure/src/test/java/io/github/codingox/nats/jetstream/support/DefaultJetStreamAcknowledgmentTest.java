@@ -159,4 +159,56 @@ class DefaultJetStreamAcknowledgmentTest {
                 .hasMessageContaining("revoked");
         verify(message, never()).ack();
     }
+
+    @Test
+    void inProgressUnlocksEvenWhenExternalRevokedSupplierThrows() throws Exception {
+        Message message = mock(Message.class);
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        DefaultJetStreamAcknowledgment ack = new DefaultJetStreamAcknowledgment(message, () -> {
+            if (calls.incrementAndGet() >= 2) {
+                throw new RuntimeException("supplier boom");
+            }
+            return false;
+        });
+
+        assertThatThrownBy(ack::inProgress)
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("supplier boom");
+
+        // 跨线程校验锁已在 finally 中释放，另一线程 revoke() 必须立即成功而不阻塞
+        assertThat(java.util.concurrent.CompletableFuture.supplyAsync(ack::revoke)
+                .get(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        assertThat(ack.revoke()).isFalse();
+        verify(message, times(1)).inProgress();
+    }
+
+    @Test
+    void revokeReturnsTrueAtMostOnceWhenConcurrentTerminalActionFails() throws Exception {
+        Message message = mock(Message.class);
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(inv -> {
+            entered.countDown();
+            release.await(3, java.util.concurrent.TimeUnit.SECONDS);
+            throw new RuntimeException("network failed");
+        }).when(message).ack();
+
+        DefaultJetStreamAcknowledgment ack = new DefaultJetStreamAcknowledgment(message);
+        java.util.concurrent.CompletableFuture<Void> ackFuture =
+                java.util.concurrent.CompletableFuture.runAsync(ack::ack);
+        assertThat(entered.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+
+        // 终态动作持锁期间首次 revoke() 返回 true
+        assertThat(ack.revoke()).isTrue();
+
+        release.countDown();
+        assertThatThrownBy(() -> ackFuture.get(2, java.util.concurrent.TimeUnit.SECONDS))
+                .hasCauseInstanceOf(RuntimeException.class);
+
+        // 锁释放后再次 revoke() 必须返回 false，且后续 ack() 被拒绝
+        assertThat(ack.revoke()).isFalse();
+        assertThatThrownBy(ack::ack)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("revoked");
+    }
 }

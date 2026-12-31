@@ -75,11 +75,12 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
             ensureActiveLocked();
             message.inProgress();
         } finally {
-            // 在释放锁前同步落盘并发期间到达的非阻塞撤销请求
-            if (state == State.ACTIVE && (revokedRequested.get() || externalRevoked.getAsBoolean())) {
-                state = State.REVOKED;
+            // 嵌套 try/finally 确保即使 externalRevoked 抛异常也绝不跳过 lock.unlock()
+            try {
+                syncRevokedStateLocked();
+            } finally {
+                lock.unlock();
             }
-            lock.unlock();
         }
     }
 
@@ -98,9 +99,8 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
                 if (state != State.ACTIVE) {
                     return false;
                 }
-                revokedRequested.set(true);
                 state = State.REVOKED;
-                return true;
+                return revokedRequested.compareAndSet(false, true);
             } finally {
                 lock.unlock();
             }
@@ -119,14 +119,22 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
             action.run();
             state = State.TERMINAL;
         } finally {
-            lock.unlock();
+            try {
+                syncRevokedStateLocked();
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    private void syncRevokedStateLocked() {
+        if (state == State.ACTIVE && (revokedRequested.get() || externalRevoked.getAsBoolean())) {
+            state = State.REVOKED;
         }
     }
 
     private void ensureActiveLocked() {
-        if (state == State.ACTIVE && (revokedRequested.get() || externalRevoked.getAsBoolean())) {
-            state = State.REVOKED;
-        }
+        syncRevokedStateLocked();
         if (state == State.TERMINAL) {
             throw new IllegalStateException("Message has already been acknowledged or terminated");
         }

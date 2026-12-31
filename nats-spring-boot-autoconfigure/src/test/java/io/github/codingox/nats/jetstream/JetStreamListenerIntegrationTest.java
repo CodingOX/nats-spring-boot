@@ -386,11 +386,15 @@ class JetStreamListenerIntegrationTest {
 
                     CompletableFuture<Void> stopFuture = CompletableFuture.runAsync(registry::stopAll);
 
-                    // 等待容器真实进入 STOPPING（isRunning(id) 转为 false 且 stopFuture 尚未完成）
+                    // 确定性等待第 2 条最后投递消息已真实转入 shutdownLastDeliveryQueue，消除 sleep 竞态
                     String listenerId = registry.getListenerIds().iterator().next();
-                    awaitCondition(3000, () -> !registry.isRunning(listenerId));
+                    JetStreamListenerContainer lastGraceContainer = (JetStreamListenerContainer)
+                            org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                                    registry, "requireContainer", listenerId);
+                    awaitCondition(3000, () -> !registry.isRunning(listenerId)
+                            && lastGraceContainer != null
+                            && lastGraceContainer.getShutdownLastDeliveryQueueSize() == 1);
                     assertThat(stopFuture).isNotDone();
-                    Thread.sleep(80);
 
                     // 放行宽限期内第 1 条消息，验证第 2 条最后投递在宽限期内完成且未触发 MAX_DELIVERIES Advisory
                     lastGraceBean.firstGate.complete(null);

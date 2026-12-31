@@ -26,6 +26,7 @@ import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
 import io.github.codingox.nats.annotation.AckMode;
+import io.github.codingox.nats.exception.NatsConfigurationException;
 import io.github.codingox.nats.jetstream.support.DefaultJetStreamAcknowledgment;
 import io.github.codingox.nats.jetstream.support.EffectiveAckWindowCalculator;
 import io.github.codingox.nats.jetstream.support.PullCreditLedger;
@@ -162,6 +163,11 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         this.id = id;
         this.spec = Objects.requireNonNull(spec, "spec must not be null");
         this.initialBinding = Objects.requireNonNull(initialBinding, "initialBinding must not be null");
+        validateConsumerFetchExpires(
+                id,
+                initialBinding.stream(),
+                initialBinding.durable(),
+                initialBinding.consumerInfo().getConsumerConfiguration());
         this.ackMode = Objects.requireNonNull(ackMode, "ackMode must not be null");
         this.autoStartup = autoStartup;
         this.concurrency = concurrency;
@@ -225,8 +231,13 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                 binding = initialBinding;
                 initialBindingConsumed = true;
             } else {
-                // 重启时重新绑定资源，确保 Consumer 配置快照最新且满足自动续期安全窗口要求
+                // 重启时重新绑定资源，确保 Consumer 配置快照最新且满足自动续期安全窗口与 fetch 最小超时要求
                 binding = resourceManager.bind(spec);
+                validateConsumerFetchExpires(
+                        id,
+                        binding.stream(),
+                        binding.durable(),
+                        binding.consumerInfo().getConsumerConfiguration());
                 if (ackMode == AckMode.AUTO && autoInProgressEnabled) {
                     EffectiveAckWindowCalculator.validateForAutoInProgress(
                             id, binding.stream(), binding.durable(),
@@ -314,9 +325,11 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
 
     private void shutdownSession(Session session, long deadlineNanos) {
         List<TrackedDelivery> bufferedToNak = new ArrayList<>();
-        // 在同一把锁内关闭接收并分流本地缓冲消息，消除与入队/派发的竞态
+        // 在同一把锁内关闭接收、发布绝对停机截止时间并分流本地缓冲消息，消除与入队/派发及微超期确认的竞态
         session.queueLock.lock();
         try {
+            session.shutdownDeadlineNanos = deadlineNanos;
+            session.shutdownDeadlineSet = true;
             session.accepting = false;
             TrackedDelivery buffered;
             while ((buffered = session.pendingQueue.poll()) != null) {
@@ -655,7 +668,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
 
         // 先做无锁快检，避免停机过期或必 NAK 的消息无谓启动续期定时器
         boolean fastAccepting = session.accepting;
-        boolean fastGraceExpired = session.graceExpired;
+        boolean fastGraceExpired = session.isGraceExpired();
         if (!fastAccepting && (fastGraceExpired || !isLastDelivery(session, msg))) {
             if (isLastDelivery(session, msg)) {
                 log.error("JetStream listener '" + id + "' received final-delivery message after shutdown grace expired; "
@@ -704,7 +717,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             } else if (session.accepting) {
                 session.pendingQueue.add(delivery);
                 disposition = Disposition.ENQUEUED;
-            } else if (!session.graceExpired && isLastDelivery(session, msg)) {
+            } else if (!session.isGraceExpired() && isLastDelivery(session, msg)) {
                 session.shutdownLastDeliveryQueue.add(delivery);
                 disposition = Disposition.ENQUEUED;
             } else if (isLastDelivery(session, msg)) {
@@ -752,7 +765,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                 Deque<TrackedDelivery> source;
                 if (session.accepting) {
                     source = session.pendingQueue;
-                } else if (!session.graceExpired) {
+                } else if (!session.isGraceExpired()) {
                     source = session.shutdownLastDeliveryQueue;
                 } else {
                     break;
@@ -924,6 +937,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         try {
             JetStreamBinding rebound = resourceManager.bind(spec);
             ConsumerConfiguration cfg = rebound.consumerInfo().getConsumerConfiguration();
+            validateConsumerFetchExpires(id, rebound.stream(), rebound.durable(), cfg);
             if (ackMode == AckMode.AUTO && autoInProgressEnabled) {
                 EffectiveAckWindowCalculator.validateForAutoInProgress(id, rebound.stream(), rebound.durable(), cfg);
             }
@@ -946,13 +960,66 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         return effectiveMaxDeliver > 0 && deliveredCount >= effectiveMaxDeliver;
     }
 
+    /**
+     * 校验 Consumer 的 {@code maxExpires} 是否满足 {@code jnats} Pull fetch 最小 1s 限制。
+     */
+    public static void validateConsumerFetchExpires(
+            String listenerId,
+            String stream,
+            String durable,
+            ConsumerConfiguration cfg) {
+        Duration maxExpires = cfg.getMaxExpires();
+        if (maxExpires != null && !maxExpires.isZero() && !maxExpires.isNegative()
+                && maxExpires.compareTo(MIN_FETCH_EXPIRES) < 0) {
+            throw new NatsConfigurationException(
+                    "JetStream listener '" + listenerId + "' (stream='" + stream + "', durable='" + durable
+                            + "') has consumer maxExpires=" + maxExpires
+                            + ", which is below the minimum jnats pull fetch expires " + MIN_FETCH_EXPIRES
+                            + ". Increase consumer maxExpires to >= 1s or leave it unset.");
+        }
+    }
+
     private Duration resolveFetchExpires(ConsumerConfiguration cfg) {
         Duration maxExpires = cfg.getMaxExpires();
         if (maxExpires != null && !maxExpires.isZero() && !maxExpires.isNegative()) {
-            Duration capped = maxExpires.compareTo(DEFAULT_FETCH_EXPIRES) < 0 ? maxExpires : DEFAULT_FETCH_EXPIRES;
-            return capped.compareTo(MIN_FETCH_EXPIRES) < 0 ? MIN_FETCH_EXPIRES : capped;
+            return maxExpires.compareTo(DEFAULT_FETCH_EXPIRES) < 0 ? maxExpires : DEFAULT_FETCH_EXPIRES;
         }
         return DEFAULT_FETCH_EXPIRES;
+    }
+
+    /**
+     * 供同包测试确定性等待停机宽限队列完成分流，不暴露到公开 API。
+     */
+    int getShutdownLastDeliveryQueueSize() {
+        Session session;
+        lifecycleLock.lock();
+        try {
+            session = this.activeSession;
+        } finally {
+            lifecycleLock.unlock();
+        }
+        if (session == null) {
+            return 0;
+        }
+        session.queueLock.lock();
+        try {
+            return session.shutdownLastDeliveryQueue.size();
+        } finally {
+            session.queueLock.unlock();
+        }
+    }
+
+    private static void cancelFutureAsync(CompletableFuture<?> future) {
+        // 异步卸载取消，避免业务挂载在返回 CompletableFuture 上的阻塞回调拖慢停机或超时路径
+        Thread.ofVirtual()
+                .name("nats-js-cancel")
+                .start(() -> {
+                    try {
+                        future.cancel(true);
+                    } catch (Throwable ex) {
+                        log.debug("异步取消 JetStream 监听任务 CompletableFuture 时发生异常", ex);
+                    }
+                });
     }
 
     private void nakSafely(Session session, Message msg, String reason) {
@@ -1072,7 +1139,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
 
         @Override
         public boolean isExpiredOrRevoked() {
-            return isSelfExpiredOrRevoked() || session.graceExpired;
+            return isSelfExpiredOrRevoked() || session.isGraceExpired();
         }
 
         @Override
@@ -1082,7 +1149,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         }
 
         private boolean isDeadlineOrGraceExpired() {
-            return session.graceExpired
+            return session.isGraceExpired()
                     || (hasMaxDeadline && (System.nanoTime() - maxDeadlineNanos) >= 0L);
         }
 
@@ -1090,7 +1157,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             long maxDelayNanos = Math.max(1L, autoInProgressMaxDuration.toNanos());
             timerLock.lock();
             try {
-                if (timersClosed || deliveryState.get() != DeliveryState.ACTIVE || session.graceExpired) {
+                if (timersClosed || deliveryState.get() != DeliveryState.ACTIVE || session.isGraceExpired()) {
                     return;
                 }
                 ScheduledFuture<?> maxFuture = sharedTimer.schedule(
@@ -1098,7 +1165,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                         maxDelayNanos,
                         TimeUnit.NANOSECONDS);
                 this.maxDurationFuture = maxFuture;
-                if (timersClosed || deliveryState.get() != DeliveryState.ACTIVE || session.graceExpired) {
+                if (timersClosed || deliveryState.get() != DeliveryState.ACTIVE || session.isGraceExpired()) {
                     maxFuture.cancel(false);
                     return;
                 }
@@ -1145,9 +1212,9 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                 if (returned != null) {
                     asyncHandedOff = true;
                     this.asyncFuture = returned;
-                    // 若 maxDuration / shutdown 已在 invoke() 返回前撤销，立即补一次取消
+                    // 若 maxDuration / shutdown 已在 invoke() 返回前撤销，异步补一次取消
                     if (deliveryState.get() == DeliveryState.REVOKED && !returned.isDone()) {
-                        returned.cancel(true);
+                        cancelFutureAsync(returned);
                     }
                 }
             } finally {
@@ -1187,7 +1254,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                 return;
             }
             if (isDeadlineOrGraceExpired()) {
-                if (!session.graceExpired) {
+                if (!session.isGraceExpired()) {
                     onMaxDurationReached();
                 }
                 return;
@@ -1287,7 +1354,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
 
         @Override
         public void onSubmitRejected() {
-            if (!session.graceExpired && !isLastDelivery(session, message)) {
+            if (!session.isGraceExpired() && !isLastDelivery(session, message)) {
                 dropAndNakSafely("executor-rejected", BUFFERED_NAK_LOCK_BUDGET_NANOS);
             } else {
                 cancelBufferedOnDrop();
@@ -1480,7 +1547,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         private void cancelActiveExecution() {
             CompletableFuture<?> future = this.asyncFuture;
             if (future != null && !future.isDone()) {
-                future.cancel(true);
+                cancelFutureAsync(future);
             }
             Thread worker = this.syncWorkerThread;
             if (worker != null && worker != Thread.currentThread()) {
@@ -1517,7 +1584,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             this.streamSequence = streamSequenceOf(message);
             this.deliveredCount = deliveredCountOf(message);
             this.acknowledgment = invoker.hasJetStreamAcknowledgment()
-                    ? new DefaultJetStreamAcknowledgment(message, () -> session.graceExpired)
+                    ? new DefaultJetStreamAcknowledgment(message, session::isGraceExpired)
                     : null;
         }
 
@@ -1538,7 +1605,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
 
         @Override
         public boolean isExpiredOrRevoked() {
-            return revoked.get() || session.graceExpired;
+            return revoked.get() || session.isGraceExpired();
         }
 
         @Override
@@ -1636,7 +1703,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
 
         @Override
         public void onSubmitRejected() {
-            if (!session.graceExpired && !isLastDelivery(session, message)) {
+            if (!session.isGraceExpired() && !isLastDelivery(session, message)) {
                 dropAndNakSafely("executor-rejected", BUFFERED_NAK_LOCK_BUDGET_NANOS);
             } else {
                 cancelBufferedOnDrop();
@@ -1669,6 +1736,8 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         volatile ConsumerConfiguration activeConsumerConfig;
         volatile boolean accepting = true;
         volatile boolean graceExpired = false;
+        volatile long shutdownDeadlineNanos;
+        volatile boolean shutdownDeadlineSet = false;
         volatile boolean rebindRequired = false;
         int inFlightCount;
         @Nullable
@@ -1685,6 +1754,11 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
 
         boolean isAccepting() {
             return accepting;
+        }
+
+        boolean isGraceExpired() {
+            return graceExpired
+                    || (shutdownDeadlineSet && (System.nanoTime() - shutdownDeadlineNanos) >= 0L);
         }
     }
 }

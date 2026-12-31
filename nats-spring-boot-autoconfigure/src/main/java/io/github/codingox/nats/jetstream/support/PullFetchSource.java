@@ -73,8 +73,12 @@ public interface PullFetchSource {
         @Override
         public PullBatch openFetch(String stream, String durable, int maxMessages, Duration expiresIn)
                 throws IOException, JetStreamApiException {
+            if (expiresIn == null || expiresIn.toMillis() < MIN_EXPIRES_MILLIS) {
+                throw new IllegalArgumentException(
+                        "Pull fetch expiresIn must be >= " + MIN_EXPIRES_MILLIS + "ms, got: " + expiresIn);
+            }
             ConsumerContext context = getOrCreateContext(stream, durable);
-            long expiresMillis = Math.max(MIN_EXPIRES_MILLIS, expiresIn.toMillis());
+            long expiresMillis = expiresIn.toMillis();
             FetchConsumeOptions options = FetchConsumeOptions.builder()
                     .maxMessages(maxMessages)
                     .expiresIn(expiresMillis)
