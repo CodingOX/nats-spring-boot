@@ -107,6 +107,9 @@ public class NatsPropertiesValidator {
 
     private void validateCore(NatsProperties.Core core) {
         requirePositive(core.getRequestTimeout(), "nats.core.request-timeout");
+        if (core.getAsyncTimeout() != null) {
+            requirePositive(core.getAsyncTimeout(), "nats.core.async-timeout");
+        }
         if (core.getDefaultConcurrency() <= 0) {
             throw new NatsConfigurationException(
                     "nats.core.default-concurrency 必须大于 0，当前值: " + core.getDefaultConcurrency());

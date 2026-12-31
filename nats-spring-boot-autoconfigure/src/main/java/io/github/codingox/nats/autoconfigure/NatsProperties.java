@@ -274,6 +274,9 @@ public class NatsProperties {
     public static class Core {
         /** NatsTemplate.request 默认超时 */
         private Duration requestTimeout = Duration.ofSeconds(5);
+        /** Core 监听/响应异步任务（CompletableFuture）可选超时保护；为空表示不启用，不复用 requestTimeout */
+        @Nullable
+        private Duration asyncTimeout;
         /** Core 监听器/响应端默认单实例并发上限 */
         private int defaultConcurrency = 1;
         /** 单个 Core 监听器/响应端的有界待处理队列上限，防过载 OOM */
@@ -290,6 +293,15 @@ public class NatsProperties {
 
         public void setRequestTimeout(Duration requestTimeout) {
             this.requestTimeout = requestTimeout;
+        }
+
+        @Nullable
+        public Duration getAsyncTimeout() {
+            return asyncTimeout;
+        }
+
+        public void setAsyncTimeout(@Nullable Duration asyncTimeout) {
+            this.asyncTimeout = asyncTimeout;
         }
 
         public int getDefaultConcurrency() {

@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
+package io.github.codingox.nats.core;
+
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.codingox.nats.codec.JacksonNatsMessageCodec;
+import io.github.codingox.nats.codec.NatsMessageCodec;
+import io.github.codingox.nats.listener.support.ListenerInvocationMode;
+import io.github.codingox.nats.listener.support.NatsListenerMethodInvoker;
+import io.nats.client.Connection;
+import io.nats.client.Dispatcher;
+import io.nats.client.Message;
+import io.nats.client.MessageHandler;
+import io.nats.client.impl.Headers;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.util.ReflectionUtils;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * {@link CoreNatsListenerContainer} 并发流控、过载策略、异步许可与优雅停机单元测试。
+ */
+class CoreNatsListenerContainerTest {
+
+    private final NatsMessageCodec codec = new JacksonNatsMessageCodec(new ObjectMapper());
+    private ScheduledExecutorService timer;
+    private Connection connection;
+    private Dispatcher dispatcher;
+    private AtomicReference<MessageHandler> handlerRef;
+
+    @BeforeEach
+    void setUp() {
+        timer = Executors.newSingleThreadScheduledExecutor();
+        connection = mock(Connection.class);
+        dispatcher = mock(Dispatcher.class);
+        handlerRef = new AtomicReference<>();
+        when(connection.createDispatcher(any(MessageHandler.class))).thenAnswer(inv -> {
+            handlerRef.set(inv.getArgument(0));
+            return dispatcher;
+        });
+    }
+
+    @AfterEach
+    void tearDown() {
+        timer.shutdownNow();
+    }
+
+    @Test
+    void shouldRunListenerOffCallbackThreadAndDropWhenQueueFull() throws Exception {
+        CountDownLatch firstStarted = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        CountDownLatch secondDone = new CountDownLatch(1);
+        List<String> executed = new CopyOnWriteArrayList<>();
+        AtomicReference<Thread> workerThreadRef = new AtomicReference<>();
+
+        class Handler {
+            void onMessage(String payload) throws InterruptedException {
+                workerThreadRef.set(Thread.currentThread());
+                executed.add(payload);
+                if ("m1".equals(payload)) {
+                    firstStarted.countDown();
+                    releaseFirst.await(2, TimeUnit.SECONDS);
+                } else if ("m2".equals(payload)) {
+                    secondDone.countDown();
+                }
+            }
+        }
+        Handler handler = new Handler();
+        NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                handler, findMethod(Handler.class, "onMessage"), Handler.class,
+                ListenerInvocationMode.CORE_LISTENER, codec, s -> s);
+
+        CoreNatsListenerContainer container = new CoreNatsListenerContainer(
+                "listener-1", "events.test", "g1", ListenerInvocationMode.CORE_LISTENER,
+                true, 1, 1, null, Duration.ofSeconds(2),
+                connection, invoker, null, timer);
+
+        container.start();
+        verify(dispatcher).subscribe("events.test", "g1");
+
+        // m1 开始执行并占住唯一的 concurrency=1 许可
+        handlerRef.get().onMessage(mockMessage("events.test", null, "m1"));
+        assertThat(firstStarted.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(workerThreadRef.get()).isNotSameAs(Thread.currentThread());
+        assertThat(workerThreadRef.get().isVirtual()).isTrue();
+
+        // m2 进入容量为 1 的等待队列，m3 触发队列满非阻塞丢弃
+        handlerRef.get().onMessage(mockMessage("events.test", null, "m2"));
+        long startNanos = System.nanoTime();
+        handlerRef.get().onMessage(mockMessage("events.test", null, "m3"));
+        assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)).isLessThan(100);
+
+        releaseFirst.countDown();
+        assertThat(secondDone.await(2, TimeUnit.SECONDS)).isTrue();
+        container.stop(Duration.ofSeconds(2));
+
+        assertThat(executed).containsExactly("m1", "m2");
+        verify(connection).closeDispatcher(dispatcher);
+    }
+
+    @Test
+    void shouldRejectOverloadedResponderImmediatelyAndSkipMessagesWithoutReplyTo() throws Exception {
+        CountDownLatch firstStarted = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        CountDownLatch secondDone = new CountDownLatch(1);
+        AtomicInteger callCount = new AtomicInteger();
+
+        class Handler {
+            String handle(String req) throws InterruptedException {
+                callCount.incrementAndGet();
+                if ("r1".equals(req)) {
+                    firstStarted.countDown();
+                    releaseFirst.await(2, TimeUnit.SECONDS);
+                } else if ("r2".equals(req)) {
+                    secondDone.countDown();
+                }
+                return "ok:" + req;
+            }
+        }
+        Handler handler = new Handler();
+        NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                handler, findMethod(Handler.class, "handle"), Handler.class,
+                ListenerInvocationMode.CORE_RESPONDER, codec, s -> s);
+        ResponderReplyWriter replyWriter = new ResponderReplyWriter(
+                connection, codec, new DefaultResponderErrorHandler(false));
+
+        CoreNatsListenerContainer container = new CoreNatsListenerContainer(
+                "resp-1", "rpc.echo", null, ListenerInvocationMode.CORE_RESPONDER,
+                true, 1, 1, null, Duration.ofSeconds(2),
+                connection, invoker, replyWriter, timer);
+        container.start();
+
+        // 无 replyTo 的消息直接跳过
+        handlerRef.get().onMessage(mockMessage("rpc.echo", null, "orphan"));
+        assertThat(callCount.get()).isZero();
+
+        // r1 占用 concurrency，r2 占满队列，r3 立即回包 SERVICE_UNAVAILABLE
+        handlerRef.get().onMessage(mockMessage("rpc.echo", "_INBOX.1", "r1"));
+        assertThat(firstStarted.await(2, TimeUnit.SECONDS)).isTrue();
+        handlerRef.get().onMessage(mockMessage("rpc.echo", "_INBOX.2", "r2"));
+        handlerRef.get().onMessage(mockMessage("rpc.echo", "_INBOX.3", "r3"));
+
+        ArgumentCaptor<Headers> errHeaders = ArgumentCaptor.forClass(Headers.class);
+        ArgumentCaptor<byte[]> errBody = ArgumentCaptor.forClass(byte[].class);
+        verify(connection).publish(eq("_INBOX.3"), errHeaders.capture(), errBody.capture());
+        assertThat(errHeaders.getValue().getFirst(ResponderError.HEADER_ERROR_CODE))
+                .isEqualTo(ResponderError.CODE_SERVICE_UNAVAILABLE);
+        assertThat(new String(errBody.getValue(), StandardCharsets.UTF_8)).isEqualTo("Service overloaded");
+
+        releaseFirst.countDown();
+        assertThat(secondDone.await(2, TimeUnit.SECONDS)).isTrue();
+        container.stop(Duration.ofSeconds(2));
+
+        verify(connection).publish("_INBOX.1", "ok:r1".getBytes(StandardCharsets.UTF_8));
+        verify(connection).publish("_INBOX.2", "ok:r2".getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void shouldHoldConcurrencyPermitUntilCompletableFutureCompletesAndGuardAsyncTimeout() throws Exception {
+        List<CompletableFuture<String>> futures = new CopyOnWriteArrayList<>();
+        AtomicInteger startedCount = new AtomicInteger();
+        CountDownLatch firstStarted = new CountDownLatch(1);
+        CountDownLatch secondStarted = new CountDownLatch(1);
+
+        class AsyncHandler {
+            CompletableFuture<String> handle(String req) {
+                int idx = startedCount.incrementAndGet();
+                CompletableFuture<String> future = new CompletableFuture<>();
+                futures.add(future);
+                if (idx == 1) {
+                    firstStarted.countDown();
+                } else if (idx == 2) {
+                    secondStarted.countDown();
+                }
+                return future;
+            }
+        }
+        AsyncHandler handler = new AsyncHandler();
+        NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                handler, findMethod(AsyncHandler.class, "handle"), AsyncHandler.class,
+                ListenerInvocationMode.CORE_RESPONDER, codec, s -> s);
+        ResponderReplyWriter replyWriter = new ResponderReplyWriter(
+                connection, codec, new DefaultResponderErrorHandler(false));
+
+        CoreNatsListenerContainer container = new CoreNatsListenerContainer(
+                "async-resp", "rpc.async", null, ListenerInvocationMode.CORE_RESPONDER,
+                true, 1, 8, Duration.ofMillis(150), Duration.ofSeconds(2),
+                connection, invoker, replyWriter, timer);
+        container.start();
+
+        handlerRef.get().onMessage(mockMessage("rpc.async", "_INBOX.1", "a1"));
+        handlerRef.get().onMessage(mockMessage("rpc.async", "_INBOX.2", "a2"));
+        assertThat(firstStarted.await(2, TimeUnit.SECONDS)).isTrue();
+        // Future 未完成且未超时前，a2 不得开始执行（许可绝不提前释放）
+        assertThat(secondStarted.await(60, TimeUnit.MILLISECONDS)).isFalse();
+
+        // a1 触发 asyncTimeout 后：回包 INTERNAL_ERROR、取消 Future、释放许可让 a2 启动
+        assertThat(secondStarted.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(futures.getFirst().isCancelled()).isTrue();
+        verify(connection).publish(eq("_INBOX.1"), any(Headers.class), any(byte[].class));
+
+        // 迟到完成不会触发重复回包
+        futures.getFirst().complete("late-value");
+        verify(connection, never()).publish(eq("_INBOX.1"), any(byte[].class));
+
+        // 正常完成 a2
+        futures.get(1).complete("ok-a2");
+        container.stop(Duration.ofSeconds(2));
+        verify(connection).publish("_INBOX.2", "ok-a2".getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void shouldWaitInFlightOnGracefulShutdownAbortOnTimeoutAndSupportRestart() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch neverComplete = new CountDownLatch(1);
+        AtomicInteger attempts = new AtomicInteger();
+
+        class Handler {
+            String handle(String req) throws InterruptedException {
+                int n = attempts.incrementAndGet();
+                if (n == 1) {
+                    started.countDown();
+                    neverComplete.await(5, TimeUnit.SECONDS);
+                }
+                return "restarted:" + req;
+            }
+        }
+        Handler handler = new Handler();
+        NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                handler, findMethod(Handler.class, "handle"), Handler.class,
+                ListenerInvocationMode.CORE_RESPONDER, codec, s -> s);
+        ResponderReplyWriter replyWriter = new ResponderReplyWriter(
+                connection, codec, new DefaultResponderErrorHandler(false));
+
+        CoreNatsListenerContainer container = new CoreNatsListenerContainer(
+                "restartable", "rpc.restart", null, ListenerInvocationMode.CORE_RESPONDER,
+                true, 1, 4, null, Duration.ofSeconds(2),
+                connection, invoker, replyWriter, timer);
+
+        container.start();
+        handlerRef.get().onMessage(mockMessage("rpc.restart", "_INBOX.1", "hang"));
+        assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+
+        long stopStart = System.nanoTime();
+        container.stop(Duration.ofMillis(120));
+        long stopElapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stopStart);
+        assertThat(container.isRunning()).isFalse();
+        assertThat(stopElapsed).isGreaterThanOrEqualTo(100).isLessThan(1000);
+        // 超时被中止后不应发送成功回包
+        verify(connection, never()).publish(eq("_INBOX.1"), any(byte[].class));
+
+        // 重启后可继续正常服务
+        Dispatcher dispatcher2 = mock(Dispatcher.class);
+        AtomicReference<MessageHandler> handlerRef2 = new AtomicReference<>();
+        when(connection.createDispatcher(any(MessageHandler.class))).thenAnswer(inv -> {
+            handlerRef2.set(inv.getArgument(0));
+            return dispatcher2;
+        });
+
+        container.start();
+        assertThat(container.isRunning()).isTrue();
+        handlerRef2.get().onMessage(mockMessage("rpc.restart", "_INBOX.2", "ok"));
+        container.stop(Duration.ofSeconds(2));
+        verify(connection).publish("_INBOX.2", "restarted:ok".getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void shouldDrainPendingResponderQueueWithServiceUnavailableOnShutdown() throws Exception {
+        CountDownLatch firstStarted = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        List<String> processed = new ArrayList<>();
+
+        class Handler {
+            String handle(String req) throws InterruptedException {
+                processed.add(req);
+                if ("r1".equals(req)) {
+                    firstStarted.countDown();
+                    releaseFirst.await(2, TimeUnit.SECONDS);
+                }
+                return "done:" + req;
+            }
+        }
+        Handler handler = new Handler();
+        NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                handler, findMethod(Handler.class, "handle"), Handler.class,
+                ListenerInvocationMode.CORE_RESPONDER, codec, s -> s);
+        ResponderReplyWriter replyWriter = new ResponderReplyWriter(
+                connection, codec, new DefaultResponderErrorHandler(false));
+
+        CoreNatsListenerContainer container = new CoreNatsListenerContainer(
+                "drain-resp", "rpc.drain", null, ListenerInvocationMode.CORE_RESPONDER,
+                true, 1, 4, null, Duration.ofSeconds(2),
+                connection, invoker, replyWriter, timer);
+        container.start();
+
+        handlerRef.get().onMessage(mockMessage("rpc.drain", "_INBOX.1", "r1"));
+        assertThat(firstStarted.await(2, TimeUnit.SECONDS)).isTrue();
+        handlerRef.get().onMessage(mockMessage("rpc.drain", "_INBOX.2", "r2"));
+
+        Thread stopThread = Thread.ofVirtual().start(() -> container.stop(Duration.ofSeconds(2)));
+        // 留短暂窗口确保 stop 进入排水流程并清理排队中的 r2
+        Thread.sleep(60);
+        releaseFirst.countDown();
+        stopThread.join(2000);
+
+        verify(connection).publish("_INBOX.1", "done:r1".getBytes(StandardCharsets.UTF_8));
+        ArgumentCaptor<Headers> h = ArgumentCaptor.forClass(Headers.class);
+        verify(connection).publish(eq("_INBOX.2"), h.capture(), any(byte[].class));
+        assertThat(h.getValue().getFirst(ResponderError.HEADER_ERROR_CODE))
+                .isEqualTo(ResponderError.CODE_SERVICE_UNAVAILABLE);
+        verify(connection, never()).publish(eq("_INBOX.2"), any(byte[].class));
+        assertThat(processed).containsExactly("r1");
+    }
+
+    private static Message mockMessage(String subject, String replyTo, String payload) {
+        Message msg = mock(Message.class);
+        when(msg.getSubject()).thenReturn(subject);
+        when(msg.getReplyTo()).thenReturn(replyTo);
+        when(msg.getData()).thenReturn(payload.getBytes(StandardCharsets.UTF_8));
+        return msg;
+    }
+
+    private static Method findMethod(Class<?> type, String name) {
+        for (Method method : ReflectionUtils.getDeclaredMethods(type)) {
+            if (method.getName().equals(name)) {
+                return method;
+            }
+        }
+        throw new IllegalArgumentException("Method not found: " + name);
+    }
+}

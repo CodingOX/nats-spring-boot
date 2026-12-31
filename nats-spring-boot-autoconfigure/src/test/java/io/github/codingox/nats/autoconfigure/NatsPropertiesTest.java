@@ -37,6 +37,7 @@ class NatsPropertiesTest {
         assertThat(properties.getShutdown().getDrainTimeout()).isEqualTo(Duration.ofSeconds(10));
 
         assertThat(properties.getCore().getRequestTimeout()).isEqualTo(Duration.ofSeconds(5));
+        assertThat(properties.getCore().getAsyncTimeout()).isNull();
         assertThat(properties.getCore().getDefaultConcurrency()).isEqualTo(1);
         assertThat(properties.getCore().getMaxPendingTasks()).isEqualTo(1024);
         assertThat(properties.getCore().isIncludeErrorMessage()).isFalse();
@@ -70,6 +71,7 @@ class NatsPropertiesTest {
                 Map.entry("nats.connection-name", "billing-service"),
                 Map.entry("nats.max-reconnects", "20"),
                 Map.entry("nats.core.request-timeout", "8s"),
+                Map.entry("nats.core.async-timeout", "15s"),
                 Map.entry("nats.core.max-pending-tasks", "2048"),
                 Map.entry("nats.jetstream.publish-timeout", "10s"),
                 Map.entry("nats.jetstream.strict-validation", "true"),
@@ -90,6 +92,7 @@ class NatsPropertiesTest {
         assertThat(bound.getConnectionName()).isEqualTo("billing-service");
         assertThat(bound.getMaxReconnects()).isEqualTo(20);
         assertThat(bound.getCore().getRequestTimeout()).isEqualTo(Duration.ofSeconds(8));
+        assertThat(bound.getCore().getAsyncTimeout()).isEqualTo(Duration.ofSeconds(15));
         assertThat(bound.getCore().getMaxPendingTasks()).isEqualTo(2048);
         assertThat(bound.getJetstream().getPublishTimeout()).isEqualTo(Duration.ofSeconds(10));
         assertThat(bound.getJetstream().isStrictValidation()).isTrue();

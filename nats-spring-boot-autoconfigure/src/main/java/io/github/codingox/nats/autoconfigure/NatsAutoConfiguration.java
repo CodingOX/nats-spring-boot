@@ -7,8 +7,14 @@ import io.github.codingox.nats.codec.NatsMessageCodec;
 import io.github.codingox.nats.connection.NatsConnectionFactory;
 import io.github.codingox.nats.connection.NatsConnectionLifecycle;
 import io.github.codingox.nats.core.DefaultNatsTemplate;
+import io.github.codingox.nats.core.DefaultResponderErrorHandler;
 import io.github.codingox.nats.core.NatsTemplate;
+import io.github.codingox.nats.core.ResponderErrorHandler;
+import io.github.codingox.nats.exception.NatsConfigurationException;
+import io.github.codingox.nats.listener.NatsListenerEndpointRegistry;
+import io.github.codingox.nats.listener.support.DefaultNatsListenerEndpointRegistry;
 import io.nats.client.Connection;
+import java.time.Duration;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -66,6 +72,32 @@ public class NatsAutoConfiguration {
             NatsMessageCodec codec,
             NatsProperties properties) {
         return new DefaultNatsTemplate(connection, codec, properties.getCore().getRequestTimeout());
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(ResponderErrorHandler.class)
+    public ResponderErrorHandler responderErrorHandler(NatsProperties properties) {
+        return new DefaultResponderErrorHandler(properties.getCore().isIncludeErrorMessage());
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(NatsListenerEndpointRegistry.class)
+    public NatsListenerEndpointRegistry natsListenerEndpointRegistry(NatsProperties properties) {
+        Duration stopTimeout = properties.getShutdown().getListenerStopTimeout();
+        if (stopTimeout == null || stopTimeout.isZero() || stopTimeout.isNegative()) {
+            throw new NatsConfigurationException(
+                    "nats.shutdown.listener-stop-timeout 必须为正数时长（> 0），当前值: " + stopTimeout);
+        }
+        return new DefaultNatsListenerEndpointRegistry(stopTimeout);
+    }
+
+    /**
+     * 声明为 {@code static}，确保 Spring 容器在注册 BeanPostProcessor 时不会过早初始化自动装配配置类。
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public static NatsCoreListenerAnnotationBeanPostProcessor natsCoreListenerAnnotationBeanPostProcessor() {
+        return new NatsCoreListenerAnnotationBeanPostProcessor();
     }
 
     /**
