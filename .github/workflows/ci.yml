@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build & Unit Tests (JDK 21)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Grant execute permission for mvnw
+        run: chmod +x mvnw
+
+      - name: Run clean test
+        run: ./mvnw -B clean test
+
+      - name: Verify starter has no spring-web dependency
+        run: |
+          TREE=$(./mvnw -B test-compile dependency:tree -pl nats-spring-boot-starter -am -Dincludes=org.springframework:spring-web)
+          echo "$TREE"
+          if echo "$TREE" | grep -q "org.springframework:spring-web"; then
+            echo "ERROR: nats-spring-boot-starter must not transitively depend on spring-web!"
+            exit 1
+          fi
