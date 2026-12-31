@@ -447,6 +447,14 @@ class DefaultNatsTemplateTest {
                 .thenThrow(new IllegalStateException("Connection closed"));
         DefaultNatsTemplate template = new DefaultNatsTemplate(connection, new DefaultNatsMessageCodec(), DEFAULT_TIMEOUT);
 
+        // 异步调用应返回失败态 CompletableFuture，而非同步抛异常逃逸
+        CompletableFuture<String> asyncFuture = template.requestAsync("orders.closed", "ping", String.class);
+        assertThat(asyncFuture).isCompletedExceptionally();
+        assertThatThrownBy(asyncFuture::join)
+                .hasCauseInstanceOf(NatsConnectionException.class)
+                .hasRootCauseInstanceOf(IllegalStateException.class);
+
+        // 同步调用仍直接抛出 NatsConnectionException
         assertThatThrownBy(() -> template.request("orders.closed", "ping", String.class))
                 .isInstanceOf(NatsConnectionException.class)
                 .hasCauseInstanceOf(IllegalStateException.class);

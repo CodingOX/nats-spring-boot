@@ -350,11 +350,15 @@ class CoreNatsListenerContainerTest {
 
             java.util.concurrent.atomic.AtomicBoolean stopped = new java.util.concurrent.atomic.AtomicBoolean(false);
             java.util.concurrent.atomic.AtomicBoolean invokedAfterStop = new java.util.concurrent.atomic.AtomicBoolean(false);
+            java.util.concurrent.atomic.AtomicBoolean repliedAfterStop = new java.util.concurrent.atomic.AtomicBoolean(false);
             java.util.concurrent.atomic.AtomicBoolean sawInternalError = new java.util.concurrent.atomic.AtomicBoolean(false);
             org.mockito.Mockito.doAnswer(inv -> {
                 Headers h = inv.getArgument(1);
                 if (ResponderError.CODE_INTERNAL_ERROR.equals(h.getFirst(ResponderError.HEADER_ERROR_CODE))) {
                     sawInternalError.set(true);
+                }
+                if (stopped.get() && ResponderError.CODE_SERVICE_UNAVAILABLE.equals(h.getFirst(ResponderError.HEADER_ERROR_CODE))) {
+                    repliedAfterStop.set(true);
                 }
                 return null;
             }).when(roundConn).publish(anyString(), any(Headers.class), any(byte[].class));
@@ -406,6 +410,8 @@ class CoreNatsListenerContainerTest {
 
             assertThat(sawInternalError).as("Round %d should never reply INTERNAL_ERROR during shutdown", round).isFalse();
             assertThat(invokedAfterStop).as("Round %d should never invoke handler after stop() returned", round).isFalse();
+            assertThat(repliedAfterStop).as("Round %d should never send SERVICE_UNAVAILABLE after stop() returned", round).isFalse();
+            assertThat(container.isRunning()).isFalse();
         }
     }
 
@@ -621,7 +627,7 @@ class CoreNatsListenerContainerTest {
                 .isEqualTo(ResponderError.CODE_INVALID_REQUEST);
         badArgContainer.stop(Duration.ofSeconds(1));
 
-        // 2) @NatsResponder 返回值编码失败应降级走 writeError
+        // 2) @NatsResponder 返回值编码失败应降级走 writeError 并映射为 INTERNAL_ERROR（不误标为客户端 INVALID_REQUEST）
         NatsMessageCodec failingEncodeCodec = new NatsMessageCodec() {
             @Override
             public byte[] encode(Object payload) {
@@ -653,8 +659,37 @@ class CoreNatsListenerContainerTest {
         org.mockito.Mockito.verify(connection, org.mockito.Mockito.timeout(1000))
                 .publish(eq("_INBOX.ef"), efHeaders.capture(), any(byte[].class));
         assertThat(efHeaders.getValue().getFirst(ResponderError.HEADER_ERROR_CODE))
-                .isEqualTo(ResponderError.CODE_INVALID_REQUEST);
+                .isEqualTo(ResponderError.CODE_INTERNAL_ERROR);
         encodeFailContainer.stop(Duration.ofSeconds(1));
+
+        // 2b) 请求体反序列化失败仍应映射为 INVALID_REQUEST
+        NatsMessageCodec failingDecodeCodec = new NatsMessageCodec() {
+            @Override
+            public byte[] encode(Object payload) {
+                return new byte[0];
+            }
+
+            @Override
+            public Object decode(byte[] data, org.springframework.core.ResolvableType targetType) {
+                throw new io.github.codingox.nats.exception.NatsSerializationException("decode boom");
+            }
+        };
+        NatsListenerMethodInvoker decodeFailInvoker = new NatsListenerMethodInvoker(
+                encodeFailHandler, findMethod(EncodeFailHandler.class, "handle"), EncodeFailHandler.class,
+                ListenerInvocationMode.CORE_RESPONDER, failingDecodeCodec, s -> s);
+        CoreNatsListenerContainer decodeFailContainer = new CoreNatsListenerContainer(
+                "decode-fail", "rpc.decfail", null, ListenerInvocationMode.CORE_RESPONDER,
+                true, 1, 4, null, Duration.ofSeconds(2),
+                connection, decodeFailInvoker,
+                new ResponderReplyWriter(connection, failingDecodeCodec, new DefaultResponderErrorHandler(false)), timer);
+        decodeFailContainer.start();
+        handlerRef.get().onMessage(mockMessage("rpc.decfail", "_INBOX.df", "x"));
+        ArgumentCaptor<Headers> dfHeaders = ArgumentCaptor.forClass(Headers.class);
+        org.mockito.Mockito.verify(connection, org.mockito.Mockito.timeout(1000))
+                .publish(eq("_INBOX.df"), dfHeaders.capture(), any(byte[].class));
+        assertThat(dfHeaders.getValue().getFirst(ResponderError.HEADER_ERROR_CODE))
+                .isEqualTo(ResponderError.CODE_INVALID_REQUEST);
+        decodeFailContainer.stop(Duration.ofSeconds(1));
 
         // 3) @NatsListener（非 Responder）触发 asyncTimeout 应释放许可让下一条消息继续执行且不回包
         AtomicInteger listenerCalls = new AtomicInteger();
@@ -738,6 +773,41 @@ class CoreNatsListenerContainerTest {
         assertThat(stoppedEarly).isFalse();
         assertThat(container.isRunning()).isFalse();
         verify(connection).closeDispatcher(dispatcher);
+    }
+
+    @Test
+    void shouldCleanupDispatcherAndAllowRestartWhenStartSubscribeThrowsError() {
+        AssertionError fatalError = new AssertionError("subscribe fatal error");
+        org.mockito.Mockito.doThrow(fatalError)
+                .doReturn(dispatcher)
+                .when(dispatcher).subscribe("rpc.err");
+
+        class Handler {
+            String handle(String req) {
+                return req;
+            }
+        }
+        Handler handler = new Handler();
+        NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                handler, findMethod(Handler.class, "handle"), Handler.class,
+                ListenerInvocationMode.CORE_RESPONDER, codec, s -> s);
+        ResponderReplyWriter replyWriter = new ResponderReplyWriter(
+                connection, codec, new DefaultResponderErrorHandler(false));
+        CoreNatsListenerContainer container = new CoreNatsListenerContainer(
+                "start-error", "rpc.err", null, ListenerInvocationMode.CORE_RESPONDER,
+                true, 1, 4, null, Duration.ofSeconds(2),
+                connection, invoker, replyWriter, timer);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(container::start)
+                .isSameAs(fatalError);
+        assertThat(container.isRunning()).isFalse();
+        verify(connection).closeDispatcher(dispatcher);
+
+        // 异常清理彻底后，允许再次 start() 成功
+        container.start();
+        assertThat(container.isRunning()).isTrue();
+        container.stop(Duration.ofSeconds(1));
+        assertThat(container.isRunning()).isFalse();
     }
 
     private static Message mockMessage(String subject, String replyTo, String payload) {

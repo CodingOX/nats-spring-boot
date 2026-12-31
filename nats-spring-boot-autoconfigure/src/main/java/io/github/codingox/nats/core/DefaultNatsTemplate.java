@@ -145,8 +145,8 @@ public class DefaultNatsTemplate implements NatsTemplate {
         try {
             rawFuture = connection.requestWithTimeout(subject, headersCopy, body, effectiveTimeout);
         } catch (IllegalStateException ex) {
-            throw new NatsConnectionException(
-                    "Failed to send NATS request to subject '" + subject + "': " + ex.getMessage(), ex);
+            return CompletableFuture.failedFuture(new NatsConnectionException(
+                    "Failed to send NATS request to subject '" + subject + "': " + ex.getMessage(), ex));
         }
 
         CompletableFuture<T> result = new CompletableFuture<>();

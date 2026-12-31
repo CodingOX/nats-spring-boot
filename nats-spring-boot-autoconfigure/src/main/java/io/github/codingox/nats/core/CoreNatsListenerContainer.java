@@ -27,6 +27,7 @@ import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
 import io.github.codingox.nats.exception.NatsConnectionException;
+import io.github.codingox.nats.exception.NatsSerializationException;
 import io.github.codingox.nats.listener.support.ListenerInvocationMode;
 import io.github.codingox.nats.listener.support.ManagedListenerContainer;
 import io.github.codingox.nats.listener.support.NatsListenerMethodInvoker;
@@ -187,20 +188,23 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
                 }
                 this.activeSession = session;
                 this.state = State.RUNNING;
-            } catch (RuntimeException ex) {
+            } catch (RuntimeException | Error ex) {
                 session.accepting.set(false);
                 Dispatcher createdDispatcher = session.dispatcher;
                 if (createdDispatcher != null) {
                     try {
                         connection.closeDispatcher(createdDispatcher);
-                    } catch (RuntimeException closeEx) {
+                    } catch (Throwable closeEx) {
+                        ex.addSuppressed(closeEx);
                         log.warn("启动失败后清理 Core NATS Dispatcher 异常 [id=" + id + "]", closeEx);
                     }
                 }
                 session.executor.shutdownNow();
-                this.activeSession = null;
-                this.state = State.STOPPED;
-                idleCondition.signalAll();
+                if (this.activeSession == null || this.activeSession == session) {
+                    this.activeSession = null;
+                    this.state = State.STOPPED;
+                    idleCondition.signalAll();
+                }
                 throw ex;
             }
         } finally {
@@ -386,9 +390,13 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
             if (!session.permits.tryAcquire()) {
                 return;
             }
+            // Dekker 式顺序 + 双检：先登记在途计数再出队与复核 accepting，消除 poll() 与 inFlightCount++ 之间的停机竞态
+            // （保证 stop() 观测到 inFlightCount==0 时，不会再有已出队消息在 stop() 返回后回包）
+            session.inFlightCount.incrementAndGet();
             Message next = session.pendingQueue.poll();
             if (next == null) {
                 session.permits.release();
+                decrementInFlightAndSignal(session);
                 // 双检：若 release 后恰好有新消息入队，继续循环抢占避免信号丢失
                 if (!session.accepting.get() || session.pendingQueue.isEmpty()) {
                     return;
@@ -396,11 +404,8 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
                 continue;
             }
 
-            // Dekker 式顺序 + 双检：先登记在途计数再复核 accepting，消除与 stop() 之间的无同步竞态
-            // （保证 tryDispatchFromQueue 读到 accepting==true 时，stop() 必能观测到 inFlightCount>=1）
             ActiveExecution execution = new ActiveExecution(session, next);
             session.activeExecutions.add(execution);
-            session.inFlightCount.incrementAndGet();
             if (!session.accepting.get()) {
                 execution.rollbackBeforeSubmit(next);
                 return;
@@ -443,6 +448,18 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
                 replyWriter.writeServiceUnavailable(message.getReplyTo(), "Service shutting down");
             } catch (RuntimeException ex) {
                 log.warn("停机拒绝排队请求回包失败 [id=" + id + "]", ex);
+            }
+        }
+    }
+
+    private void decrementInFlightAndSignal(Session session) {
+        int remaining = session.inFlightCount.decrementAndGet();
+        if (remaining == 0) {
+            lifecycleLock.lock();
+            try {
+                idleCondition.signalAll();
+            } finally {
+                lifecycleLock.unlock();
             }
         }
     }
@@ -589,7 +606,12 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
             }
             // 先回包 SERVICE_UNAVAILABLE 再释放计数，保证 stop() 返回前已发出停机拒绝响应
             try {
-                rejectQueuedMessageOnShutdown(next);
+                if (isResponder()) {
+                    rejectQueuedMessageOnShutdown(next);
+                } else {
+                    log.warn("Core NATS Listener 停机期间丢弃未提交执行的已出队消息 [id=" + id
+                            + ", subject=" + next.getSubject() + "]");
+                }
             } finally {
                 releaseSlot();
             }
@@ -627,7 +649,13 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
                     try {
                         replyWriter.writeSuccess(message.getReplyTo(), result);
                     } catch (Throwable encodeEx) {
-                        replyWriter.writeError(message.getSubject(), message, message.getReplyTo(), encodeEx);
+                        // 区分服务端响应编码失败与客户端请求解码失败，避免默认处理器误映射为 INVALID_REQUEST
+                        Throwable mapped = (encodeEx instanceof NatsSerializationException
+                                || encodeEx instanceof IllegalArgumentException)
+                                ? new IllegalStateException(
+                                        "Failed to encode NATS responder reply: " + encodeEx.getMessage(), encodeEx)
+                                : encodeEx;
+                        replyWriter.writeError(message.getSubject(), message, message.getReplyTo(), mapped);
                     }
                 }
             } finally {
@@ -666,15 +694,7 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
         private void releaseSlot() {
             session.activeExecutions.remove(this);
             session.permits.release();
-            int remaining = session.inFlightCount.decrementAndGet();
-            if (remaining == 0) {
-                lifecycleLock.lock();
-                try {
-                    idleCondition.signalAll();
-                } finally {
-                    lifecycleLock.unlock();
-                }
-            }
+            decrementInFlightAndSignal(session);
             if (session.accepting.get()) {
                 tryDispatchFromQueue(session);
             }
