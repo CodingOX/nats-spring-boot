@@ -1,8 +1,8 @@
-# NATS Spring Boot 对外 API 与配置设计草案
+# NATS Spring Boot 对外 API 与配置设计草案（v2 收口版）
 
-2026-12-31 · 草案阶段（待评审后进入实现）。背景与原则见[设计讨论纪要](./design-discussion.md)，术语见[项目词汇表](../GLOSSARY.md)。
+2026-12-31 · 经过一轮可靠性与契约评审后收口（待确认工程坐标后冻结进入实现）。背景与原则见[设计讨论纪要](./design-discussion.md)，术语见[项目词汇表](../GLOSSARY.md)。
 
-本文只聚焦**使用者直接接触的表面积**：Template、注解、方法签名、配置项、异常契约、生命周期和极简扩展点。坚持「默认完善、接口克制、复用 NATS 原生机制」，不提前规划内部模块拆分。
+本文只聚焦**使用者直接接触的表面积与消费可靠性契约**：Template、注解、确认权矩阵、异步生命周期、重投边界、过载与停机、配置项和扩展点契约。坚持「默认完善、接口克制、复用 NATS 原生机制」。
 
 ---
 
@@ -12,11 +12,11 @@
 | --- | --- | --- |
 | Core 发布 / 请求响应 | `NatsTemplate` | `Headers` |
 | Core 订阅 / 响应请求 | `@NatsListener` / `@NatsResponder` | `Message`、`Headers` |
-| JetStream 持久化发布 | `JetStreamTemplate` | `PublishAck`、`Headers` |
+| JetStream 持久化发布 | `JetStreamTemplate` | `PublishAck`、`PublishOptions`、`Headers` |
 | JetStream 持久消费 | `@JetStreamListener` | `Message`、`Headers`、`NatsJetStreamMetaData` |
 | 进阶操作（KV、ObjectStore、自定义管理） | 直接注入 `Connection` / `JetStream` / `JetStreamManagement` | 全部 `jnats` 原生 API |
 
-> 注：下文代码中的包名与类名均为草案命名，待确认 Maven 坐标与根包前缀后定稿。
+> 注：下文包名与类名均为草案命名，待确认 Maven 坐标与根包前缀后定稿。
 
 ---
 
@@ -24,7 +24,7 @@
 
 ### 2.1 `NatsTemplate`
 
-聚焦高频同步/异步发布与请求响应，避免排列组合式重载；复用 `io.nats.client.impl.Headers` 和 `org.springframework.core.ParameterizedTypeReference`（来自 `spring-core`，不引入 `spring-web` 也不泄露 Jackson 泛型类型）。
+保持同步与异步、单类型与泛型 **2 × 2 完全对称**，复用 `io.nats.client.impl.Headers` 和 `org.springframework.core.ParameterizedTypeReference`（来自 `spring-core`，不引入 `spring-web` 也不泄露 Jackson 泛型类型）。
 
 ```java
 public interface NatsTemplate {
@@ -33,35 +33,46 @@ public interface NatsTemplate {
     void publish(String subject, @Nullable Object payload);
     void publish(String subject, @Nullable Object payload, Headers headers);
 
-    // --- 同步请求响应 ---
+    // --- 同步请求响应（Class / ParameterizedTypeReference 完全对称） ---
     <T> T request(String subject, @Nullable Object payload, Class<T> responseType);
-    <T> T request(String subject, @Nullable Object payload, Class<T> responseType, Duration timeout);
     <T> T request(String subject, @Nullable Object payload, Class<T> responseType, RequestOptions options);
-
     <T> T request(String subject, @Nullable Object payload, ParameterizedTypeReference<T> responseType);
     <T> T request(String subject, @Nullable Object payload, ParameterizedTypeReference<T> responseType, RequestOptions options);
 
-    // --- 异步请求响应 ---
+    // --- 异步请求响应（与同步方法完全对称） ---
     <T> CompletableFuture<T> requestAsync(String subject, @Nullable Object payload, Class<T> responseType);
     <T> CompletableFuture<T> requestAsync(String subject, @Nullable Object payload, Class<T> responseType, RequestOptions options);
+    <T> CompletableFuture<T> requestAsync(String subject, @Nullable Object payload, ParameterizedTypeReference<T> responseType);
     <T> CompletableFuture<T> requestAsync(String subject, @Nullable Object payload, ParameterizedTypeReference<T> responseType, RequestOptions options);
 }
 ```
 
-`RequestOptions` 仅承载单次调用覆盖项：
+`RequestOptions` 提供常用快捷工厂方法，无需在 `NatsTemplate` 上堆叠不对称重载：
 
 ```java
 public record RequestOptions(
     @Nullable Duration timeout,
     @Nullable Headers headers
 ) {
+    public static RequestOptions ofTimeout(Duration timeout) { ... }
+    public static RequestOptions ofHeaders(Headers headers) { ... }
     public static Builder builder() { ... }
 }
 ```
 
 - 未指定 `timeout` 时使用全局 `nats.core.request-timeout`（默认 `5s`）。
-- 请求超时**不默认重试**，防止有副作用的远端操作被重复触发。
-- 需要完全操控原始 `Message` 时，直接注入 `Connection` 调用 `connection.request(...)`。
+- 请求超时**不默认重试**，避免重复触发有副作用的远端操作。
+- **空响应体与错误响应解析顺序**：
+
+| 响应情况 | 期望行为 |
+| --- | --- |
+| 携带 `X-Error-Code` 响应头 | **最高优先级**，直接抛出 `NatsRemoteException`（不反序列化响应体） |
+| `responseType == Void.class` 且响应体为空 | 成功，返回 `null` |
+| `responseType == byte[].class` 且响应体为空 | 返回空数组 `byte[0]` |
+| `responseType == String.class` 且响应体为空 | 返回空字符串 `""` |
+| 普通 DTO / 泛型类型且响应体为空 | 抛出 `NatsSerializationException` |
+
+- 需要直接操作原始响应 `Message` 时，注入 `Connection` 调用原生 `connection.request(...)`。
 
 ### 2.2 `@NatsListener`
 
@@ -91,7 +102,7 @@ public @interface NatsListener {
 ```
 
 - `subject` 必填（支持 `*`、`>` 通配符与 `${...}` 占位符）；为空时启动失败。
-- 仅允许 `void` 或 `CompletableFuture<Void>` 返回值；若声明了非空返回值，启动时 Fail-Fast 拒绝，引导改用 `@NatsResponder`。
+- 仅允许 `void` 或 `CompletableFuture<Void>` 返回值；声明其他返回值时启动期 Fail-Fast 拒绝，引导改用 `@NatsResponder`。
 
 ### 2.3 `@NatsResponder`
 
@@ -109,7 +120,7 @@ public @interface NatsResponder {
     String subject() default "";
 
     /**
-     * 队列组名称。
+     * 队列组名称（已确认默认策略）。
      * 为空时默认使用 nats.core.default-responder-queue-group（默认绑定 spring.application.name），
      * 避免同服务多实例部署时一个请求被多个实例同时执行。
      * 显式设为 NO_QUEUE_GROUP 时关闭 Queue Group。
@@ -122,9 +133,9 @@ public @interface NatsResponder {
 }
 ```
 
-- **为什么默认开启 Queue Group**：Request-Reply 服务多实例扩缩容时，若不设 Queue Group，同服务 N 个实例会同时收到并执行同一请求，极易引发重复扣减或资源浪费。若既未配置 `spring.application.name` 也未显式指定 `queueGroup`，启动时提示明确错误要求配置。
-- **空 `replyTo` 处理**：若收到没有 `replyTo` 的普通发布消息，记录 `WARN` 日志并跳过（不抛未捕获异常）。
-- **返回值**：支持 `T`、`void`（存在 `replyTo` 时回复空消息体表示成功确认）、`CompletableFuture<T>`；不支持响应式流或裸 `Future`，启动时拒绝。
+- 若既未配置 `spring.application.name`（及 `default-responder-queue-group`），也未显式指定 `queueGroup`（含 `NO_QUEUE_GROUP`），启动时明确报错提示配置。
+- 若收到不含 `replyTo` 的普通发布消息，记录 `WARN` 日志并跳过。
+- 返回值支持 `void`（存在 `replyTo` 时回复空消息体表示完成）、任意对象 `T`、`CompletableFuture<T>`；不支持其他返回类型。
 
 ---
 
@@ -132,7 +143,7 @@ public @interface NatsResponder {
 
 ### 3.1 `JetStreamTemplate`
 
-直接返回 `io.nats.client.api.PublishAck`，将 `messageId`（`Nats-Msg-Id`）作为一等公民快捷参数暴露。
+直接复用 `io.nats.client.api.PublishAck`、`io.nats.client.impl.Headers` 和原生 `io.nats.client.PublishOptions`，不再维护一份逐字段复制的包装对象，同时将 `messageId`（`Nats-Msg-Id`）作为高频快捷重载暴露。
 
 ```java
 public interface JetStreamTemplate {
@@ -140,34 +151,23 @@ public interface JetStreamTemplate {
     // --- 同步发布 ---
     PublishAck publish(String subject, @Nullable Object payload);
     PublishAck publish(String subject, @Nullable Object payload, String messageId);
-    PublishAck publish(String subject, @Nullable Object payload, JetStreamPublishOptions options);
+    PublishAck publish(String subject, @Nullable Object payload,
+                       @Nullable Headers headers, @Nullable PublishOptions options);
 
-    // --- 异步发布 ---
+    // --- 异步发布（与同步方法完全对称） ---
     CompletableFuture<PublishAck> publishAsync(String subject, @Nullable Object payload);
     CompletableFuture<PublishAck> publishAsync(String subject, @Nullable Object payload, String messageId);
-    CompletableFuture<PublishAck> publishAsync(String subject, @Nullable Object payload, JetStreamPublishOptions options);
+    CompletableFuture<PublishAck> publishAsync(String subject, @Nullable Object payload,
+                                               @Nullable Headers headers, @Nullable PublishOptions options);
 }
 ```
 
-`JetStreamPublishOptions` 直接映射到 `jnats` 原生 `PublishOptions` 能力，不削弱乐观并发与防重语义：
-
-```java
-public record JetStreamPublishOptions(
-    @Nullable String messageId,                  // 映射 Nats-Msg-Id
-    @Nullable Headers headers,                   // 附加自定义 Headers
-    @Nullable String expectedStream,             // 校验目标 Stream
-    @Nullable String expectedLastMsgId,          // 乐观锁：期望上一条消息 ID
-    @Nullable Long expectedLastSequence,         // 乐观锁：期望 Stream 最新序号
-    @Nullable Long expectedLastSubjectSequence,  // 乐观锁：期望该 Subject 最新序号
-    @Nullable Duration streamTimeout             // 单次等待 PubAck 超时
-) {
-    public static Builder builder() { ... }
-}
-```
+- 未在 `PublishOptions` 中指定 `streamTimeout` 时，自动应用全局 `nats.jetstream.publish-timeout`（默认 `5s`）。
+- 若 `headers` 中已携带 `Nats-Msg-Id` 且 `PublishOptions` 也设置了 `messageId`，由 Starter 明确校验冲突并抛出 `IllegalArgumentException`，避免静默覆盖。
 
 ### 3.2 `@JetStreamListener`
 
-注解属性保持极简；**用空字符串 `""` 和 `StartPolicy.DEFAULT` 作为哨兵值**，在启动期精确区分「业务显式声明」与「Starter 全局默认值」，避免触发无意义的配置漂移告警。
+注解属性保持极简；用空字符串 `""` 和 `StartPolicy.DEFAULT` 作为哨兵值，在启动期精确区分「业务显式声明」与「Starter 全局默认值」。
 
 ```java
 @Target(ElementType.METHOD)
@@ -195,7 +195,10 @@ public @interface JetStreamListener {
     /** 单实例内并发上限；为空时取全局默认；支持 ${...} 占位符 */
     String concurrency() default "";
 
-    /** 单实例有界预取数；为空时默认与 concurrency 保持一致；支持 ${...} 占位符 */
+    /**
+     * 本实例未完成消息持有总量上限（执行中 + 已拉取待执行 + 在途 Pull 额度）。
+     * 为空时默认等于 concurrency；显式声明时必须 >= concurrency。
+     */
     String prefetch() default "";
 
     /** 显式声明 AckWait（如 "30s"）；为空时使用全局默认且不触发已有 Consumer 漂移告警 */
@@ -212,11 +215,11 @@ public enum AckMode { AUTO, MANUAL }
 public enum StartPolicy { DEFAULT, ALL, NEW }
 ```
 
-> 诸如 `inactiveThreshold`、`maxAckPending`、`backOff` 阶梯数组等低频高级 Consumer 参数不塞进注解，通过 `JetStreamConsumerCustomizer` 扩展点或运维预建 Consumer 控制。
+> 低频高级 Consumer 参数（如 `inactiveThreshold`、`maxAckPending`、`backOff` 阶梯数组等）不塞进注解，通过 `JetStreamConsumerCustomizer` 扩展点（仅新建时生效）或运维预建 Consumer 管理。
 
 ### 3.3 手动确认接口 `JetStreamAcknowledgment`
 
-仅在 `ackMode = AckMode.MANUAL` 时可注入方法参数，提供清晰的有限操作集合：
+仅在 `ackMode = AckMode.MANUAL` 时可注入方法参数，强制**单次终态语义**（`ack` / `nak` / `nakWithDelay` / `term` 任一成功后进入终态，后续重复调用任一确认或续期方法抛出 `IllegalStateException`）：
 
 ```java
 public interface JetStreamAcknowledgment {
@@ -225,14 +228,13 @@ public interface JetStreamAcknowledgment {
     void nakWithDelay(Duration delay);
     void term();
     void inProgress();
+    boolean isAcknowledged(); // 是否已执行过终态操作（ack / nak / term）
 }
 ```
 
 ---
 
-## 四、监听器方法参数注入与签名校验
-
-`@NatsListener`、`@NatsResponder`、`@JetStreamListener` 共用统一的参数解析器，所有非法签名均在 **Spring 启动期 Fail-Fast 拒绝**。
+## 四、方法签名、确认权矩阵与启动期校验
 
 ### 4.1 支持的参数类型（顺序任意）
 
@@ -241,14 +243,12 @@ public interface JetStreamAcknowledgment {
 | `byte[]` | 全部 | 原始载荷，不经过 JSON 编解码 |
 | `String` | 全部 | 按 UTF-8 解码，不经过 JSON 编解码 |
 | 任意对象 / Record / 泛型（如 `OrderCreated`、`List<Item>`） | 全部 | 通过 `NatsMessageCodec` 按完整泛型类型反序列化 |
-| `io.nats.client.Message` | 全部 | 原生消息对象；**注入 `Message` 不隐式改变 `AckMode`** |
-| `io.nats.client.impl.Headers` | 全部 | 消息头；消息无 Header 时注入空 `Headers` 实例（非 null） |
-| `@NatsSubject String subject` | 全部 | 当前消息实际命中的具体 Subject（通配符订阅高频需求） |
+| `io.nats.client.Message` | 全部 | 原生消息逃生舱；**注入 `Message` 不隐式改变 `AckMode`** |
+| `io.nats.client.impl.Headers` | 全部 | 消息头；无 Header 时注入空 `Headers` 实例（非 null） |
+| `@NatsSubject String subject` | 全部 | 当前消息实际命中的具体 Subject |
 | `@NatsHeader("X-Trace-Id") String val` | 全部 | 读取单个 Header（支持 `required = false`、`defaultValue`） |
 | `io.nats.client.impl.NatsJetStreamMetaData` | 仅 `@JetStreamListener` | JetStream 元数据（序号、投递次数、堆积量、时间戳） |
-| `JetStreamAcknowledgment` | 仅 `@JetStreamListener(ackMode = MANUAL)` | 手动确认句柄 |
-
-辅助参数注解（极简）：
+| `JetStreamAcknowledgment` | 仅 `@JetStreamListener(ackMode = MANUAL)` | 托管手动确认句柄 |
 
 ```java
 @Target(ElementType.PARAMETER)
@@ -267,70 +267,96 @@ public @interface NatsHeader {
 }
 ```
 
-### 4.2 启动期 Fail-Fast 规则
+### 4.2 允许的返回类型矩阵
 
-以下情况直接抛出 `NatsConfigurationException` 阻止应用启动：
+| 注解 / 模式 | 允许的返回类型 | 其他返回类型 |
+| --- | --- | --- |
+| `@NatsListener` | `void`、`CompletableFuture<Void>` | 启动失败 |
+| `@NatsResponder` | `void`、任意对象 `T`、`CompletableFuture<T>` | 启动失败 |
+| `@JetStreamListener(AUTO)` | `void`、`CompletableFuture<Void>` | 启动失败 |
+| `@JetStreamListener(MANUAL)` | `void` | 启动失败 |
 
-1. 方法参数中出现超过 1 个无法归类为元数据/逃生舱的载荷参数。
-2. 在 `@NatsListener` / `@NatsResponder` 中声明 `NatsJetStreamMetaData` 或 `JetStreamAcknowledgment`。
-3. 在 `@JetStreamListener(ackMode = AUTO)` 中声明 `JetStreamAcknowledgment`（杜绝自动与手动双重确认冲突）。
-4. 在 `@JetStreamListener(ackMode = MANUAL)` 中返回非 `void` 类型（手动模式下返回异步 `CompletableFuture` 易造成确认权归属模糊）。
-5. 声明了不支持的返回类型（如 `@NatsListener` 返回对象、或任一注解返回 `Flux` / 裸 `Future`）。
-6. 同一 `ApplicationContext` 中有两个 `@JetStreamListener` 解析到相同的 `(stream, durable)`。
+### 4.3 JetStream 确认权闭环矩阵
+
+| 场景 | 明确行为 |
+| --- | --- |
+| `MANUAL` 未声明 `JetStreamAcknowledgment` 也未声明原生 `Message` | **启动失败**（业务无任何途径确认消息） |
+| `MANUAL` 反序列化失败（尚未进入业务方法） | 由 Starter 按不可重试异常执行 `term()`，记录结构化错误日志与指标 |
+| `MANUAL` 正常返回，但未通过 `JetStreamAcknowledgment` 执行终态操作 | 打印 `WARN` 日志，**绝不自动 ACK**（若仅注入原生 `Message`，Starter 无法观测其内部调用，由业务自负） |
+| `MANUAL` 已调用 `JetStreamAcknowledgment` 终态操作后，方法再抛异常 | 记录业务异常日志，**绝不重复确认** |
+| `MANUAL` 对 `JetStreamAcknowledgment` 重复调用终态操作（如 `ack()` 后再 `nak()` 或二次 `ack()`） | 抛出 `IllegalStateException` 暴露编码错误 |
+| `AUTO` 模式下声明 `JetStreamAcknowledgment` | **启动失败** |
+| `AUTO` 模式下注入原生 `Message` 并手动调用 `message.ack()`/`nak()`/`term()` | **明确为不受支持行为**：原生 `Message` 是底层逃生舱，绕过 Starter 直接操作将导致重复确认风险；需要手动确认必须显式声明 `ackMode = MANUAL` |
+
+### 4.4 启动期 Fail-Fast 清单
+
+以下配置或签名问题均在 Spring 启动阶段直接抛出 `NatsConfigurationException`：
+
+1. 监听方法存在超过 1 个无法归类为元数据/逃生舱的载荷参数。
+2. 在 Core 监听器中声明 `NatsJetStreamMetaData` 或 `JetStreamAcknowledgment`。
+3. 违反 4.2 返回类型矩阵或 4.3 确认权矩阵（含 `MANUAL` 缺失确认参数、`AUTO` 注入 `JetStreamAcknowledgment`）。
+4. 同一 `ApplicationContext` 内有两个 `@JetStreamListener` 解析到相同的 `(stream, durable)`。
+5. 显式配置了 `prefetch > 0` 且 `prefetch < concurrency`（否则并发度无法跑满）。
+6. 启用 `auto-in-progress` 时，服务端 Consumer 最小有效确认窗口低于安全可调度阈值（见 8.3）。
+7. `nats.auth.*` 同时配置多种互斥认证方式。
+8. `@NatsResponder` 既无应用名/默认队列组也未显式指定 `queueGroup`。
 
 ---
 
 ## 五、确定性解析与资源校验规范
 
-### 5.1 Durable 推导算法（发布后锁定兼容）
+### 5.1 Durable 推导算法与兼容测试向量（发布后锁定兼容）
 
 当 `@JetStreamListener` 未显式指定 `durable` 时：
 
-1. 读取 `rawAppName = spring.application.name`（支持通过 `nats.jetstream.durable-prefix` 覆盖）与占位符解析后的 `rawSubject`。
-2. 若 `rawAppName` 为空，直接启动失败，提示配置 `spring.application.name` 或显式指定 `durable`。
-3. 计算确定性短摘要：`shortHash = hex(SHA-256(UTF8(rawAppName + "\0" + rawSubject)))[0..8]`（8 位小写十六进制；`\0` 分隔消除拼接歧义）。
-4. 构造可读片段（仅保留 `[A-Za-z0-9_-]`，符合 NATS Durable 字符约束）：
-   - `appPart`：非法字符替换为 `-`，合并连续 `-`，去除首尾 `-`，最长 32 字符。
-   - `subjectPart`：`.` → `-`、`*` → `any`、`>` → `all`，其余非法字符替换为 `-`，合并连续 `-`，去除首尾 `-`，最长 48 字符。
+1. 读取 `rawAppName`（来自 `nats.jetstream.durable-prefix`，默认绑定 `spring.application.name`）与占位符解析后的 `rawSubject`。
+2. 若 `rawAppName` 为空，直接启动失败，提示配置应用名或显式指定 `durable`。
+3. 计算短摘要：`shortHash = hex(SHA-256(UTF-8(rawAppName + "\0" + rawSubject)))[0..8]`（8 位小写十六进制；`\0` 分隔消除拼接歧义）。
+4. 构造可读片段（仅保留 `[A-Za-z0-9_-]`，符合 NATS Durable 命名约束）：
+   - `appPart`：非法字符替换为 `-`，合并连续 `-`，去除首尾 `-`，最长 32 字符；**若清洗后为空，回退为 `"app"`**。
+   - `subjectPart`：`.` → `-`、`*` → `any`、`>` → `all`，其余非法字符替换为 `-`，合并连续 `-`，去除首尾 `-`，最长 48 字符；**若清洗后为空，回退为 `"sub"`**。
 5. 拼接结果：`{appPart}--{subjectPart}--{shortHash}`。
 
-示例：
-- `inventory-service` + `order.created` → `inventory-service--order-created--a8f31c92`
-- `inventory-service` + `order-created` → `inventory-service--order-created--b721d4ef`
-- `inventory-service` + `order.*` → `inventory-service--order-any--3c91e04a`
+**兼容测试向量（SHA-256 实测值，后续作为单元测试固定断言）：**
 
-> 提醒：`spring.application.name` 改名会导致推导结果变化；订单、支付等核心业务仍建议显式声明 `durable`。
+| `rawAppName` | `rawSubject` | 期望 Durable 名称 |
+| --- | --- | --- |
+| `inventory-service` | `order.created` | `inventory-service--order-created--479f51dc` |
+| `inventory-service` | `order-created` | `inventory-service--order-created--a789aa24` |
+| `inventory-service` | `order.*` | `inventory-service--order-any--5e45e088` |
+
+> 提醒：`spring.application.name` 变更会改变推导出的消费身份；订单、支付等核心业务仍建议显式指定 `durable`。
 
 ### 5.2 Stream 三级解析优先级
 
-1. **注解显式声明 `stream`**：直接使用，跳过映射与反查。
-2. **全局静态映射（`nats.jetstream.streams`）**：用 NATS 原生 Subject 通配符语义（`*` / `>`）匹配；命中唯一 Stream 即采用，命中多个时直接启动失败报错（不继续反查猜测）。
-3. **JetStream 服务端自动反查**：调用 `JetStreamManagement.getStreamNames(subject)`；唯一命中则采用，0 个匹配、多个匹配或权限不足（No Responders / Authorization Violation）时启动失败，并在异常中明确提示「可通过显式指定 `stream` 或配置 `nats.jetstream.streams` 解决」。
+1. **注解显式声明 `stream`**：直接使用，跳过静态映射与服务端反查。
+2. **全局静态映射（`nats.jetstream.streams`）**：按 NATS 原生 Subject 通配符语义（`*` / `>`）匹配；命中唯一 Stream 即采用，命中多个时直接启动失败（不继续猜测）。
+3. **JetStream 服务端自动反查**：调用 `JetStreamManagement.getStreamNames(subject)`；唯一命中则采用，0 个匹配、多个匹配或权限不足时启动失败，并提示可通过显式声明 `stream` 或配置 `nats.jetstream.streams` 解决。
 
 ### 5.3 Stream 与 Consumer 配置漂移分级
 
 | 资源 / 差异类别 | 默认策略 | 严格模式（`strict-validation=true`） |
 | --- | --- | --- |
-| Stream 不存在 | `BIND_ONLY` 启动失败（仅 `CREATE_IF_ABSENT` 时按最小配置创建） | 启动失败 |
-| 已存在 Stream 配置不同 | 不修改，静默绑定（按 Subject 校验是否覆盖监听主题） | 启动失败 |
-| Consumer 不存在 | `CREATE_IF_ABSENT` 按注解 + 全局默认创建（`BIND_ONLY` 启动失败） | 按 provisioning 策略 |
+| Stream 不存在 | `BIND_ONLY` 启动失败（仅 `CREATE_IF_ABSENT` 按最小配置创建） | 启动失败 |
+| 已存在 Stream 配置不同 | 不修改，校验 Subject 覆盖关系后绑定 | 启动失败 |
+| Consumer 不存在 | `CREATE_IF_ABSENT` 创建（`BIND_ONLY` 启动失败） | 按 provisioning 策略 |
 | 已有 Consumer：**语义不兼容**（Filter Subject、Pull/Push、ACK Policy） | **直接启动失败** | **直接启动失败** |
-| 已有 Consumer：**显式运行参数差异**（注解显式声明的 `ackWait` / `maxDeliver` 等与服务端不符） | 打印 `WARN` 并以服务端配置为准 | **启动失败** |
-| 已有 Consumer：**Starter 默认值与服务端不符** | 不告警，直接使用服务端配置 | 不告警 |
-| 已有 Consumer：**`StartPolicy` 差异** | 仅 `INFO`/`WARN` 提示首次策略不同，绝不重置进度 | 仅提示，不失败 |
+| 已有 Consumer：**显式运行参数差异**（注解显式声明的 `ackWait` / `maxDeliver` 等与服务端不符） | 打印 `WARN`，以服务端实际配置为准 | **启动失败** |
+| 已有 Consumer：**Starter 默认值与服务端不符** | 不告警，直接使用服务端实际配置 | 不告警 |
+| 已有 Consumer：**`StartPolicy` 差异** | 仅提示首次创建策略不同，绝不重置已有进度 | 仅提示，不失败 |
 
 ---
 
 ## 六、`nats.*` 配置项设计
 
-### 6.1 最简起步（零样板）
+### 6.1 最简起步
 
 ```yaml
 nats:
   servers: nats://localhost:4222
 ```
 
-### 6.2 完整配置参考（克制版）
+### 6.2 完整配置参考
 
 ```yaml
 nats:
@@ -342,7 +368,7 @@ nats:
   reconnect-wait: 2s
   max-reconnects: -1                         # -1 表示无限重连（沿用 jnats 默认）
 
-  auth:                                      # 认证方式互斥，混配多个时启动失败
+  auth:                                      # 互斥校验，混配多个时启动失败
     username: ""
     password: ""
     token: ""
@@ -358,15 +384,15 @@ nats:
     insecure: false                          # 仅限本地测试，开启时启动打印 WARN
 
   shutdown:
-    listener-stop-timeout: 30s               # 等待在途业务任务完成的上限
+    listener-stop-timeout: 30s               # 等待在途业务任务完成的宽限上限
     drain-timeout: 10s                       # 仅对 Starter 自建连接执行 drain 的超时
 
   core:
     request-timeout: 5s                      # NatsTemplate.request 默认超时
     default-concurrency: 1
+    max-pending-tasks: 1024                  # 单 Core 监听器有界等待队列上限（防过载 OOM）
     default-responder-queue-group: ${spring.application.name:}
-    error-header-prefix: "X-Error-"          # 禁止配置为 "Nats-"（启动校验拒绝）
-    include-error-message: false             # 未知异常默认不回传 message，防泄露敏感信息
+    include-error-message: false             # 未知异常默认不回传 message，防敏感信息泄露
 
   jetstream:
     enabled: true                            # 按需延迟触发，纯 Core 应用无 JetStream 也能启动
@@ -378,7 +404,7 @@ nats:
     stream-provisioning: bind_only           # bind_only（默认） | create_if_absent（仅推荐 DEV）
     consumer-provisioning: create_if_absent  # create_if_absent（默认） | bind_only
 
-    streams:                                 # 全局静态映射（兼容最小权限，也可供 DEV 自动建流复用）
+    streams:                                 # 全局静态映射（兼容最小权限，也可供 DEV 建流复用）
       - name: ORDERS
         subjects:
           - order.>
@@ -388,24 +414,29 @@ nats:
 
     consumer:                                # 全局默认值（新建 Consumer & 本地流控）
       concurrency: 1
-      prefetch: 0                            # <=0 表示自动跟随 concurrency（避免单并发预取堆积超时）
+      prefetch: 0                            # <=0 表示跟随 concurrency（本地未完成消息持有总量）
       ack-wait: 30s
       max-deliver: 5                         # 总投递次数（含首次）
       start-policy: all                      # all（默认） | new
       auto-in-progress:
         enabled: true
-        max-duration: 5m                     # 自动续期总时长上限（间隔 = 服务端有效 ackWait / 3）
+        max-duration: 5m                     # 自动续期总时长上限
       retry:
         initial-delay: 1s
         multiplier: 2.0
         max-delay: 30s
 ```
 
-### 6.3 关于 `prefetch` 默认跟随 `concurrency` 的说明
+### 6.3 `prefetch` 计数口径（已确认）
 
-若 `concurrency = 1` 而本地预取固定为 10，当单条业务处理耗时 5 秒时，第 10 条消息在本地队列干等 45 秒就会超过 `ackWait = 30s` 触发误重投，同时在多实例扩缩容时也会造成「单个实例囤货、新扩容实例空闲」的负载倾斜。
+`prefetch` 严格定义为**本实例本地持有未完成消息的总量上限**（默认 `prefetch = concurrency`）：
 
-因此默认令 `prefetch = concurrency`（当配置 `prefetch <= 0` 时），确保本地不无谓囤积消息；高吞吐、低耗时场景允许按需调大 `prefetch`。
+```text
+本地已占用额度 = 执行中任务数 + 本地已拉取待执行消息数 + 已发出尚未返回的 Pull 请求额度
+可继续拉取量   = max(0, prefetch - 本地已占用额度)
+```
+
+只有当「执行中任务释放许可」或「Pull 请求超时/部分返回释放未用额度」后，拉取循环才会按 `可继续拉取量` 补发新的 Pull 请求，从根源避免单并发囤积消息和并行 Pull 超发。
 
 ---
 
@@ -417,82 +448,117 @@ nats:
 NatsException (abstract RuntimeException)
 ├── NatsConnectionException           # 连接不可用、认证失败、断连
 ├── NatsSerializationException        # 编解码失败（JetStream 下默认不可重试）
-├── NatsConfigurationException        # 启动期配置错误、签名非法、Stream/Durable 冲突、严格漂移失败
-├── NatsNonRetryableException         # 业务可主动抛出，指示 JetStream 立即 term() 不再重试
+├── NatsConfigurationException        # 启动期配置错误、签名非法、冲突、严格漂移失败
+├── NatsNonRetryableException         # 业务主动抛出，指示 JetStream 立即 term() 不再重试
 ├── NatsRequestException              # Request-Reply 调用失败基类
 │   ├── NatsRequestTimeoutException   # 请求超时（不代表远端未执行）
-│   ├── NatsNoRespondersException     # 无在线 Responder（对应服务端 503 状态）
-│   └── NatsRemoteException           # 远端明确返回错误（含 errorCode、errorMessage、headers）
+│   ├── NatsNoRespondersException     # 无在线 Responder（服务端 503 No Responders）
+│   └── NatsRemoteException           # 远端返回错误（含 errorCode、errorMessage、headers）
 └── JetStreamException                # JetStream API 或操作异常
 ```
 
-### 7.2 Request-Reply 错误回包协议
+### 7.2 Request-Reply 错误回包协议（首版固定）
 
-- **保留命名空间校验**：禁止使用 `Nats-` 前缀；若用户把 `nats.core.error-header-prefix` 配为 `Nats-`（大小写不敏感），启动时直接报错。
-- **默认 Header**：
-  - `X-Error-Code`：错误码（如 `ORDER_NOT_FOUND`、`INTERNAL_ERROR`）。
-  - `X-Error-Message`：安全可读描述（UTF-8）；未知异常默认固定返回 `"Internal error"`，除非开启 `include-error-message` 或由 `ResponderErrorHandler` 明确放行。
-- **请求侧识别**：收到回包后优先检查 `X-Error-Code`；若存在则直接抛出 `NatsRemoteException`，不尝试将错误体反序列化为目标返回类型。
+为避免各服务独立修改错误头导致跨服务互操作割裂，首版**固定协议头**（遵循 NATS 规范，绝不使用保留前缀 `Nats-`）：
 
-### 7.3 JetStream 本地失败处理与服务端 Advisory 衔接
+- `X-Error-Code`：稳定错误码（内置系统码：`INTERNAL_ERROR`、`INVALID_REQUEST`、`SERVICE_UNAVAILABLE`）。
+- `X-Error-Message`：安全可读描述（UTF-8）；未显式映射的未知异常默认固定返回 `"Internal error"`，除非开启 `include-error-message` 或由 `ResponderErrorHandler` 显式放行，绝不回传堆栈、SQL 或内部路径。
 
-在 `AUTO` 模式下，当业务或反序列化抛出异常时，交由 `JetStreamFailureHandler` 决策（返回 `FailureAction`：`NAK_WITH_DELAY(Duration)` / `NAK` / `TERM`）：
+### 7.3 JetStream 重投耗尽判定与服务端 Advisory 衔接
+
+重投上限判定**必须以服务端 Consumer 实际生效的 `effectiveMaxDeliver` 为准**（绝不用 Starter 本地默认值替代），正确处理 NATS 原生默认值 `-1`（无限重投）：
+
+```java
+boolean exhausted = effectiveMaxDeliver > 0 && deliveredCount >= effectiveMaxDeliver;
+```
+
+| 服务端 `effectiveMaxDeliver` | 语义与默认行为 |
+| --- | --- |
+| `<= 0`（如 NATS 原生 `-1`） | 无限重投；`exhausted` 恒为 `false`，始终按有上限（`max-delay`）的退避执行 `NAK_WITH_DELAY` |
+| `1` | 首次投递即最后一次；失败直接进入最终失败分支 |
+| `N > 1`（如 `5`） | 前 `N - 1` 次执行指数退避 `NAK_WITH_DELAY`，第 `N` 次进入最终失败分支 |
+
+`AUTO` 模式下，异常交由 `JetStreamFailureHandler` 决策（返回 `FailureAction`：`NAK_WITH_DELAY(Duration)` / `NAK` / `TERM`）：
 
 | 异常场景 | 默认动作 | 触发的 JetStream 服务端行为 |
 | --- | --- | --- |
 | `NatsSerializationException` 或 `NatsNonRetryableException` | `TERM` + 结构化错误日志 + Metrics | 立即终止投递，服务端发出 `MSG_TERMINATED` Advisory |
-| 其他异常且 `deliveredCount < maxDeliver` | `NAK_WITH_DELAY(退避延迟)` + `WARN` 日志 + Metrics | 延迟后重新投递 |
-| 其他异常且 `deliveredCount >= maxDeliver` | `NAK` + 结构化最终失败日志 + Metrics | 服务端按 `MaxDeliver` 结算不再重投，发出 `MAX_DELIVERIES` Advisory |
+| 其他异常且 `!exhausted` | `NAK_WITH_DELAY(退避延迟)` + `WARN` + Metrics | 延迟后重新投递 |
+| 其他异常且 `exhausted` | `NAK` + 结构化最终失败日志 + Metrics | 服务端按 `MaxDeliver` 结算不再重投，发出 `MAX_DELIVERIES` Advisory |
 
-> 边界说明：若最后一次投递发生 JVM 崩溃，客户端无机会执行本地回调，服务端在 `AckWait` 到期后仍会发出 `MAX_DELIVERIES` Advisory。需要可靠死信告警或转存时，应基于服务端 Advisory 单独建设。
+> 边界说明：最后一次投递发生 JVM 崩溃时，本地回调无机会执行，服务端在确认窗口到期后仍会发出 `MAX_DELIVERIES` Advisory。可靠死信告警或转存应基于服务端 Advisory 单独设计。
 
 ---
 
-## 八、消费执行、续期与优雅停机生命周期
+## 八、并发执行、异步生命周期、续期与优雅停机
 
-### 8.1 线程隔离与虚拟线程
+### 8.1 线程隔离与差异化过载策略
 
-- `jnats` 的回调分发线程绝不直接执行用户业务逻辑。
-- 每个监听器容器将消息提交到隔离的业务执行器（JDK 21 下默认使用虚拟线程执行器，允许用户自定义替换），并通过 `Semaphore(concurrency)` 严格限制本实例在途任务数。
+`jnats` 回调分发线程绝不执行业务代码；业务提交至隔离执行器（JDK 21 下默认虚拟线程执行器，可自定义替换）。**Core 与 JetStream 必须采用各自匹配的过载保护**：
 
-### 8.2 自动续期（`inProgress()`）
+| 入口类型 | 过载保护机制 |
+| --- | --- |
+| `@JetStreamListener` | 严格遵守 `prefetch` 持有总量，槽位满时停止发起 Pull 请求，消息安全留在服务端 Stream |
+| `@NatsListener` | 单监听器独立有界等待队列（默认 `nats.core.max-pending-tasks = 1024`）+ `Semaphore(concurrency)`；队列满时不阻塞 `jnats` 分发线程，非阻塞丢弃并输出限流 `WARN` 日志与过载 Metrics |
+| `@NatsResponder` | 同上使用有界等待队列；队列满时不静默丢弃让调用方干等超时，而是立即回包 `X-Error-Code: SERVICE_UNAVAILABLE` / `X-Error-Message: Service overloaded` 并记录过载 Metrics |
+
+### 8.2 同步与异步（`CompletableFuture`）统一生命周期契约
+
+**核心公理**：一次消费的生命周期，从获取并发/持有许可开始，到最终同步执行结束或异步 `CompletableFuture` 完成并落地最终确认（或确认资格被撤销）后结束，**而非 Java 方法返回时结束**。
+
+1. **许可释放时机**：同步方法在返回并完成确认/回包后释放并发与持有额度；异步方法在 `CompletableFuture` 完成并完成确认/回包（或超时撤销资格）后才释放，**绝不在返回 Future 时提前释放**。
+2. **异常解包**：异步异常完成时，自动解包 `CompletionException` / `ExecutionException`，将真实业务异常交由 `ResponderErrorHandler` 或 `JetStreamFailureHandler`。
+3. **返回 `null` Future**：声明返回 `CompletableFuture` 的监听/响应方法若返回 `null`，视为非法返回并按业务异常处理，绝不挂起许可。
+4. **原子确认资格守卫（防迟到 ACK）**：每条 JetStream `AUTO` 消息绑定独立的原子终态状态机（`ACTIVE → COMPLETED / REVOKED`）。当发生以下任一事件时状态置为 `REVOKED`：
+   - 自动续期达到 `auto-in-progress.max-duration` 上限（尝试 `future.cancel(true)` 并打印 `ERROR`）；
+   - 优雅停机达到 `listener-stop-timeout` 宽限上限（尝试 `future.cancel(true)` 并打印 `WARN`）。
+   一旦进入 `REVOKED`，停止续期且**后续即便迟到的异步任务最终成功完成，也绝不再发送 `ack()`**（仅打印 `WARN` 提示出现停机/超时后迟到完成），避免将已重投的消息错误确认。
+
+### 8.3 自动续期（`inProgress()`）精确窗口规则
 
 - 仅在 `ackMode = AUTO` 且 `auto-in-progress.enabled = true` 时启用。
-- 续期间隔优先按**服务端 Consumer 实际生效的 `ackWait / 3`** 计算（下限 `1s`），避免本地默认值与服务端实际值不一致导致续期滞后。
-- 累计续期达到 `max-duration`（默认 `5m`）后自动停止续期并打印 `WARN`，防止僵死任务永久占住消息。
+- **有效确认窗口计算**：按服务端 Consumer 实际配置计算，并考虑 `BackOff` 对 `AckWait` 的覆盖语义——若 Consumer 配置了 `BackOff` 列表，且当前投递次数 `deliveredCount`（1-based）命中 `BackOff` 对应槽位，以该 `BackOff` 时长作为本次投递的有效确认窗口，否则取服务端 `ackWait`（具体服务端版本细节将在真实 NATS 集成测试中核验）。
+- **取消硬编码 `1s` 下限**：按 `interval = effectiveAckWindow / 3` 调度。
+- **短窗口启动校验**：启动绑定 Consumer 时检查其最小有效确认窗口（`min(ackWait, min(backOff))`）：
+  - `< 300ms`（续期间隔 `< 100ms`，受 JVM 调度与网络 RTT 影响无法可靠续期）：直接启动失败，提示关闭该消费者的 `auto-in-progress` 或调大 `ackWait`。
+  - `300ms ~ 1s`：允许启动，但打印 `WARN` 提示短窗口下自动续期存在网络竞态风险。
+- 累计续期达到 `max-duration`（默认 `5m`）后停止续期并撤销自动确认资格。
 
-### 8.3 优雅停机顺序（基于 Spring `SmartLifecycle`）
+### 8.4 优雅停机顺序（基于 Spring `SmartLifecycle`）
 
-1. **前置停止阶段**：监听容器设置较晚启动、较早关闭的 lifecycle phase，确保在数据源与其他业务 Bean 销毁前先停消费。
+1. **前置停止阶段**：监听容器设置较晚启动、较早关闭的 lifecycle phase，确保在数据源与核心业务 Bean 销毁前先停消费。
 2. **截断新流入**：
-   - Core 监听器与 Responder 停止接收新消息（退订/排空订阅）。
-   - JetStream 监听器停止 Pull 循环；本地预取队列中**尚未开始执行**的消息立即主动 `nak()`，让同组其他存活实例立即接管，无需干等 `AckWait`。
-3. **等待在途任务**：等待当前正在执行的任务完成（含异步 `CompletableFuture`），最长等待 `listener-stop-timeout`（默认 `30s`）；期间正常完成的任务照常 `ack()` 或发送 Responder 回包。
-4. **超时保护**：超时仍未结束的任务取消续期、中断执行，**严禁执行 `ack()`**，并打印含未完成任务数的 `WARN` 日志。
-5. **按所有权关闭连接**：
-   - 若 `Connection` 由 Starter 自动创建：执行 `connection.drain(drainTimeout)`，失败或超时兜底 `connection.close()`。
-   - 若 `Connection` 为外部提供 Bean：不执行 `drain()`/`close()`。
+   - Core 监听器与 Responder 退订/停止接收新消息。
+   - JetStream 监听器立即停止发起新 Pull 请求。
+3. **分类处置本地已预取但尚未开始执行的 JetStream 消息**（不承诺全部预取消息均可被其他实例接管）：
+   - **仍有剩余投递机会**（`effectiveMaxDeliver <= 0 || deliveredCount < effectiveMaxDeliver`）：立即主动 `nak()`，让同组其他存活实例秒级接管。
+   - **已是最后一次投递机会**（`effectiveMaxDeliver > 0 && deliveredCount >= effectiveMaxDeliver`）：**严禁主动 `nak()`**（避免一次业务未跑就耗尽最后投递次数），优先纳入本实例 `listener-stop-timeout` 宽限期内继续执行；若宽限期耗尽仍未能完成，则放弃执行（不 ACK、不主动 NAK），记录包含 `(stream, durable, streamSequence, deliveredCount)` 的结构化 `ERROR` 日志与指标，由服务端确认窗口超时后触发 Advisory 告警。
+4. **等待在途任务**：阻塞等待所有执行中任务（含异步 `CompletableFuture` 与上述进入宽限期的最后投递消息）完成，最长等待 `listener-stop-timeout`（默认 `30s`）；期间正常完成的任务照常 `ack()` 或发送 Responder 回包。
+5. **超时收尾**：宽限期耗尽仍未结束的任务，立即撤销其确认资格（`REVOKED`）、停止续期并中断/取消，**严禁将未完成任务 ACK**，输出含未完成任务数的 `WARN` 日志。
+6. **按连接所有权关闭**：
+   - 若 `Connection` 由 Starter 自动创建：执行 `connection.drain(drainTimeout)`，超时或失败时兜底 `connection.close()`。
+   - 若 `Connection` 为外部提供的 Spring Bean：绝不执行 `drain()`/`close()`。
 
 ---
 
-## 九、极简扩展点清单（共 5 个）
+## 九、扩展点与执行契约
 
-坚持最小公开接口面，所有扩展点均为普通 Spring Bean（或函数式接口），默认开箱即用：
+不预设扩展点数量上限，但保持首版极简；明确每个扩展点的 Bean 数量、执行时机、覆盖规则与异常兜底：
 
-| 扩展点接口 | 作用 | 默认实现 |
-| --- | --- | --- |
-| `NatsMessageCodec` | 对象与 `byte[]` 互转（支持 `ResolvableType` 泛型） | 复用应用 `ObjectMapper` 的 JSON 编解码器（`byte[]`/`String` 直通） |
-| `ResponderErrorHandler` | 将 `@NatsResponder` 异常转为自定义错误头与错误体 | 映射为 `X-Error-Code` / `X-Error-Message`，隐藏未知异常细节 |
-| `JetStreamFailureHandler` | 决定 `AUTO` 模式下本地异常走 `NAK_WITH_DELAY` / `NAK` / `TERM` | 指数退避 + 不可重试异常 `TERM` + 结构化日志与 Metrics |
-| `NatsConnectionOptionsCustomizer` | 自定义底层 `io.nats.client.Options.Builder` | 无（透出全部原生连接参数） |
-| `JetStreamConsumerCustomizer` | 按 `(listenerId, stream, durable)` 自定义 `ConsumerConfiguration.Builder` | 无（透出原生 Consumer 高级配置） |
+| 扩展点接口 | Bean 数量与覆盖规则 | 执行时机 | 自身抛出异常时的兜底行为 |
+| --- | --- | --- | --- |
+| `NatsMessageCodec` | 单例（`@ConditionalOnMissingBean` 替换默认实现） | 每次发布编码、请求/响应编解码、监听反序列化 | 包装为 `NatsSerializationException`（JetStream 消费侧触发 `TERM`） |
+| `ResponderErrorHandler` | 单例（`@ConditionalOnMissingBean` 替换默认实现） | `@NatsResponder` 业务或反序列化失败需要构建错误回包时 | 记录 `ERROR` 日志，回退发送安全默认头 `X-Error-Code: INTERNAL_ERROR` / `X-Error-Message: Internal error` |
+| `JetStreamFailureHandler` | 单例（`@ConditionalOnMissingBean` 替换默认实现） | `@JetStreamListener(AUTO)` 本地捕获异常时 | 记录 `ERROR` 日志，兜底按默认退避 `NAK_WITH_DELAY`（若已 `exhausted` 则普通 `NAK`） |
+| `NatsConnectionOptionsCustomizer` | 允许多个 Bean（按 Spring `@Order` 顺序依次执行） | 仅当 Starter 自行创建 `Connection`、构建 `Options.Builder` 时 | 直接中断应用启动（Fail-Fast） |
+| `JetStreamConsumerCustomizer` | 允许多个 Bean（按 Spring `@Order` 顺序依次执行） | **仅在新建 Consumer 时**（`CREATE_IF_ABSENT` 且服务端不存在时）执行；已有 Consumer 不调用 | 直接中断应用启动；且所有 Customizer 执行完毕后，Starter **强制复检关键语义**（必须为 Pull、Explicit ACK、兼容 Filter Subject），违反则启动失败 |
 
 ---
 
-## 十、编码前最终确认项（3 项）
+## 十、编码前唯一待确认项
 
-本草案评审通过后，只需拍板以下 3 项即可初始化 Maven 项目并进入阶段一实现：
+经本轮评审，`@NatsResponder` 默认 Queue Group（绑定 `spring.application.name` + `NO_QUEUE_GROUP` 显式关闭）与 `prefetch = concurrency`（本地未完成消息持有总量口径）均已确认。
 
-1. **工程坐标与基线**：目标 Spring Boot 版本（如 `3.4.x` / `3.5.x`）、Maven `groupId` / `artifactId` 与 Java 根包名。
-2. **`@NatsResponder` 默认 Queue Group**：是否确认默认绑定 `spring.application.name`（避免多实例重复执行同一请求），并提供 `NO_QUEUE_GROUP` 显式关闭？
-3. **JetStream `prefetch` 默认联动策略**：是否确认默认 `prefetch = concurrency`（单并发下默认不囤积多条未执行消息，避免排队超时与负载不均）？
+冻结对外 API 并初始化 Maven 项目前，仅需拍板以下 **1 项工程基线**：
+
+- **工程坐标与依赖基线**：Maven `groupId` / `artifactId`、Java 根包名、目标 Spring Boot 主力版本（如 `3.4.x` / `3.5.x` 及对应的 Jackson 2.x 兼容边界）。
