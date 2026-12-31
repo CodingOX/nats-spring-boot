@@ -29,6 +29,7 @@ import io.github.codingox.nats.listener.NatsListenerEndpointRegistry;
 import io.github.codingox.nats.listener.support.DefaultNatsListenerEndpointRegistry;
 import io.github.codingox.nats.listener.support.ListenerInvocationMode;
 import io.github.codingox.nats.listener.support.NatsListenerMethodInvoker;
+import io.github.codingox.nats.observability.NatsMetricsRecorder;
 import io.nats.client.Connection;
 import org.springframework.aop.framework.AopInfrastructureBean;
 import org.springframework.aop.framework.AopProxyUtils;
@@ -180,6 +181,8 @@ public class NatsCoreListenerAnnotationBeanPostProcessor
         }
 
         ResponderReplyWriter replyWriter = new ResponderReplyWriter(connection, codec, errorHandler);
+        NatsMetricsRecorder metricsRecorder = beanFactory.getBeanProvider(NatsMetricsRecorder.class)
+                .getIfAvailable(NatsMetricsRecorder::noop);
         Duration stopTimeout = properties.getShutdown().getListenerStopTimeout();
         Duration asyncTimeout = properties.getCore().getAsyncTimeout();
         int maxPendingTasks = properties.getCore().getMaxPendingTasks();
@@ -192,11 +195,11 @@ public class NatsCoreListenerAnnotationBeanPostProcessor
             if (candidate.annotations().listener() != null) {
                 registerCoreListener(candidate, candidate.annotations().listener(), connection, codec,
                         registry, stopTimeout, asyncTimeout, maxPendingTasks, defaultConcurrency,
-                        headerValueResolver, generatedIdSeq);
+                        headerValueResolver, generatedIdSeq, metricsRecorder);
             } else {
                 registerCoreResponder(candidate, candidate.annotations().responder(), connection, codec,
                         replyWriter, registry, stopTimeout, asyncTimeout, maxPendingTasks, defaultConcurrency,
-                        defaultResponderGroup, environment, headerValueResolver, generatedIdSeq);
+                        defaultResponderGroup, environment, headerValueResolver, generatedIdSeq, metricsRecorder);
             }
         }
     }
@@ -212,7 +215,8 @@ public class NatsCoreListenerAnnotationBeanPostProcessor
             int maxPendingTasks,
             int defaultConcurrency,
             UnaryOperator<String> headerValueResolver,
-            Map<String, Integer> generatedIdSeq) {
+            Map<String, Integer> generatedIdSeq,
+            NatsMetricsRecorder metricsRecorder) {
         String label = formatMethodLabel(candidate);
         String subject = resolveRequiredSubject(ann.subject(), label);
         String queueGroup = resolveOptionalQueueGroup(ann.queueGroup(), label);
@@ -227,7 +231,7 @@ public class NatsCoreListenerAnnotationBeanPostProcessor
         CoreNatsListenerContainer container = new CoreNatsListenerContainer(
                 id, subject, queueGroup, ListenerInvocationMode.CORE_LISTENER,
                 autoStartup, concurrency, maxPendingTasks, asyncTimeout, stopTimeout,
-                connection, invoker, null, registry.getSharedTimer());
+                connection, invoker, null, registry.getSharedTimer(), metricsRecorder);
         registry.registerContainer(container);
     }
 
@@ -245,7 +249,8 @@ public class NatsCoreListenerAnnotationBeanPostProcessor
             @Nullable String defaultResponderGroup,
             Environment environment,
             UnaryOperator<String> headerValueResolver,
-            Map<String, Integer> generatedIdSeq) {
+            Map<String, Integer> generatedIdSeq,
+            NatsMetricsRecorder metricsRecorder) {
         String label = formatMethodLabel(candidate);
         String subject = resolveRequiredSubject(ann.subject(), label);
         String queueGroup = resolveResponderQueueGroup(ann.queueGroup(), defaultResponderGroup, environment, label);
@@ -260,7 +265,7 @@ public class NatsCoreListenerAnnotationBeanPostProcessor
         CoreNatsListenerContainer container = new CoreNatsListenerContainer(
                 id, subject, queueGroup, ListenerInvocationMode.CORE_RESPONDER,
                 autoStartup, concurrency, maxPendingTasks, asyncTimeout, stopTimeout,
-                connection, invoker, replyWriter, registry.getSharedTimer());
+                connection, invoker, replyWriter, registry.getSharedTimer(), metricsRecorder);
         registry.registerContainer(container);
     }
 

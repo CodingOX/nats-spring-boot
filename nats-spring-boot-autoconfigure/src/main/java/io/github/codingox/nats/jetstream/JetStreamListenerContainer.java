@@ -33,6 +33,7 @@ import io.github.codingox.nats.jetstream.support.PullCreditLedger;
 import io.github.codingox.nats.jetstream.support.PullFetchSource;
 import io.github.codingox.nats.listener.support.ManagedListenerContainer;
 import io.github.codingox.nats.listener.support.NatsListenerMethodInvoker;
+import io.github.codingox.nats.observability.NatsMetricsRecorder;
 import io.nats.client.Connection;
 import io.nats.client.JetStreamApiException;
 import io.nats.client.JetStreamStatusCheckedException;
@@ -113,6 +114,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
     private final JetStreamFailureHandler failureHandler;
     private final DefaultJetStreamFailureHandler fallbackFailureHandler;
     private final ScheduledExecutorService sharedTimer;
+    private final NatsMetricsRecorder metricsRecorder;
 
     private final ReentrantLock lifecycleLock = new ReentrantLock();
     private final Condition stoppedCondition = lifecycleLock.newCondition();
@@ -141,6 +143,31 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             JetStreamFailureHandler failureHandler,
             DefaultJetStreamFailureHandler fallbackFailureHandler,
             ScheduledExecutorService sharedTimer) {
+        this(id, spec, initialBinding, ackMode, autoStartup, concurrency, prefetch,
+                autoInProgressEnabled, autoInProgressMaxDuration, defaultStopTimeout,
+                connection, resourceManager, pullFetchSource, invoker, failureHandler,
+                fallbackFailureHandler, sharedTimer, NatsMetricsRecorder.noop());
+    }
+
+    public JetStreamListenerContainer(
+            String id,
+            JetStreamResourceSpec spec,
+            JetStreamBinding initialBinding,
+            AckMode ackMode,
+            boolean autoStartup,
+            int concurrency,
+            int prefetch,
+            boolean autoInProgressEnabled,
+            Duration autoInProgressMaxDuration,
+            Duration defaultStopTimeout,
+            Connection connection,
+            JetStreamResourceManager resourceManager,
+            PullFetchSource pullFetchSource,
+            NatsListenerMethodInvoker invoker,
+            JetStreamFailureHandler failureHandler,
+            DefaultJetStreamFailureHandler fallbackFailureHandler,
+            ScheduledExecutorService sharedTimer,
+            @Nullable NatsMetricsRecorder metricsRecorder) {
         if (!StringUtils.hasText(id)) {
             throw new IllegalArgumentException("id must not be blank");
         }
@@ -183,6 +210,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         this.fallbackFailureHandler = Objects.requireNonNull(fallbackFailureHandler,
                 "fallbackFailureHandler must not be null");
         this.sharedTimer = Objects.requireNonNull(sharedTimer, "sharedTimer must not be null");
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : NatsMetricsRecorder.noop();
     }
 
     @Override
@@ -1094,6 +1122,10 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
 
         private final AtomicReference<DeliveryState> deliveryState = new AtomicReference<>(DeliveryState.ACTIVE);
         private final AtomicBoolean slotReleased = new AtomicBoolean(false);
+        private final AtomicBoolean consumeRecorded = new AtomicBoolean(false);
+        private final AtomicBoolean ackRecorded = new AtomicBoolean(false);
+        private volatile boolean started;
+        private volatile long startNanos;
         private final ReentrantLock ackLock = new ReentrantLock();
         private final ReentrantLock timerLock = new ReentrantLock();
         private boolean timersClosed;
@@ -1181,6 +1213,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         public void run() {
             if (isExpiredOrRevoked()) {
                 deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.REVOKED);
+                recordAckOnce("revoked");
                 cancelTimers();
                 releaseSlotOnce();
                 return;
@@ -1192,10 +1225,13 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                 // 先发布 syncWorkerThread 再复核停机/截止时间，构成双向内存屏障
                 if (isExpiredOrRevoked()) {
                     deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.REVOKED);
+                    recordAckOnce("revoked");
                     cancelTimers();
                     releaseSlotOnce();
                     return;
                 }
+                this.startNanos = System.nanoTime();
+                this.started = true;
 
                 CompletableFuture<?> returned = invoker.invoke(
                         message,
@@ -1293,6 +1329,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             if (!deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.REVOKED)) {
                 return;
             }
+            recordAckOnce("revoked");
             cancelTimers();
             cancelActiveExecution();
             boolean discardedBuffered = discardBufferedDelivery(session, this);
@@ -1308,6 +1345,10 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         public boolean onShutdownExpired() {
             if (!deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.REVOKED)) {
                 return false;
+            }
+            recordAckOnce("revoked");
+            if (started) {
+                recordConsumeOnce("revoked");
             }
             cancelTimers();
             cancelActiveExecution();
@@ -1367,6 +1408,8 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                 if (isDeadlineOrGraceExpired()) {
                     deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.REVOKED);
                 }
+                recordAckOnce("revoked");
+                recordConsumeOnce("revoked");
                 cancelTimers();
                 log.warn("JetStream listener '" + id + "' completed late after acknowledgment eligibility was revoked; "
                         + "skipping ACK (stream='" + session.stream + "', durable='" + session.durable
@@ -1377,6 +1420,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
 
             boolean completed = false;
             boolean expired = false;
+            boolean ackSucceeded = false;
             ackLock.lock();
             try {
                 // 在 ackLock 内再次复核截止时间与停机宽限标志后再切换 COMPLETED，防止持锁等待期间越界误确认
@@ -1387,6 +1431,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                     completed = true;
                     try {
                         message.ack();
+                        ackSucceeded = true;
                     } catch (RuntimeException ex) {
                         log.error("JetStream listener '" + id + "' failed to ACK message "
                                 + "(stream='" + session.stream + "', durable='" + session.durable
@@ -1398,8 +1443,14 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             }
 
             if (completed) {
+                if (ackSucceeded) {
+                    recordAckOnce("ack");
+                }
+                recordConsumeOnce("success");
                 cancelTimers();
             } else {
+                recordAckOnce("revoked");
+                recordConsumeOnce("revoked");
                 if (expired) {
                     cancelTimers();
                 }
@@ -1415,6 +1466,8 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                 if (isDeadlineOrGraceExpired()) {
                     deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.REVOKED);
                 }
+                recordAckOnce("revoked");
+                recordConsumeOnce("revoked");
                 cancelTimers();
                 log.warn("JetStream listener '" + id + "' failed late after acknowledgment eligibility was revoked; "
                         + "skipping NAK/TERM (stream='" + session.stream + "', durable='" + session.durable
@@ -1439,6 +1492,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
 
             boolean completed = false;
             boolean expired = false;
+            boolean actionSucceeded = false;
             ackLock.lock();
             try {
                 if (isDeadlineOrGraceExpired()) {
@@ -1448,6 +1502,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                     completed = true;
                     try {
                         executeFailureAction(ctx, action);
+                        actionSucceeded = true;
                     } catch (RuntimeException ex) {
                         log.error("JetStream listener '" + id + "' failed to execute failure action " + action
                                 + " (stream='" + session.stream + "', durable='" + session.durable
@@ -1459,8 +1514,14 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             }
 
             if (completed) {
+                if (actionSucceeded) {
+                    recordFailureMetrics(ctx, action);
+                }
+                recordConsumeOnce("error");
                 cancelTimers();
             } else {
+                recordAckOnce("revoked");
+                recordConsumeOnce("revoked");
                 if (expired) {
                     cancelTimers();
                 }
@@ -1469,6 +1530,35 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                         + "', streamSequence=" + streamSequence + ", deliveredCount=" + deliveredCount + ")", error);
             }
             releaseSlotOnce();
+        }
+
+        private void recordFailureMetrics(JetStreamFailureContext ctx, FailureAction action) {
+            switch (action.type()) {
+                case TERM -> recordAckOnce("term");
+                case NAK -> {
+                    recordAckOnce("nak");
+                    if (!ctx.isExhausted()) {
+                        metricsRecorder.recordJetStreamRetry(id, session.stream, session.durable);
+                    }
+                }
+                case NAK_WITH_DELAY -> {
+                    recordAckOnce("nak_delay");
+                    metricsRecorder.recordJetStreamRetry(id, session.stream, session.durable);
+                }
+            }
+        }
+
+        private void recordAckOnce(String action) {
+            if (ackRecorded.compareAndSet(false, true)) {
+                metricsRecorder.recordJetStreamAck(id, session.stream, session.durable, action);
+            }
+        }
+
+        private void recordConsumeOnce(String outcome) {
+            if (consumeRecorded.compareAndSet(false, true)) {
+                long elapsed = started ? System.nanoTime() - startNanos : 0L;
+                metricsRecorder.recordJetStreamConsume(id, session.stream, session.durable, "auto", outcome, elapsed);
+            }
         }
 
         private FailureAction resolveFailureAction(JetStreamFailureContext ctx) {
@@ -1574,6 +1664,9 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         private final DefaultJetStreamAcknowledgment acknowledgment;
         private final AtomicBoolean revoked = new AtomicBoolean(false);
         private final AtomicBoolean slotReleased = new AtomicBoolean(false);
+        private final AtomicBoolean consumeRecorded = new AtomicBoolean(false);
+        private volatile boolean started;
+        private volatile long startNanos;
         private CreditPhase creditPhase = CreditPhase.IN_FLIGHT;
         @Nullable
         private volatile Thread workerThread;
@@ -1584,8 +1677,15 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             this.streamSequence = streamSequenceOf(message);
             this.deliveredCount = deliveredCountOf(message);
             this.acknowledgment = invoker.hasJetStreamAcknowledgment()
-                    ? new DefaultJetStreamAcknowledgment(message, session::isGraceExpired)
+                    ? new DefaultJetStreamAcknowledgment(message, session::isGraceExpired, this::onManualAckAction)
                     : null;
+        }
+
+        private void onManualAckAction(String action) {
+            metricsRecorder.recordJetStreamAck(id, session.stream, session.durable, action);
+            if ("nak".equals(action) || "nak_delay".equals(action)) {
+                metricsRecorder.recordJetStreamRetry(id, session.stream, session.durable);
+            }
         }
 
         @Override
@@ -1626,11 +1726,14 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                     releaseSlotOnce();
                     return;
                 }
+                this.startNanos = System.nanoTime();
+                this.started = true;
                 invoker.invoke(
                         message,
                         acknowledgment,
                         (result, error) -> {
                             if (error != null) {
+                                recordConsumeOnce("error");
                                 // 业务抛错后绝不自动确认或重复确认，交由业务句柄状态与服务端 ackWait 兜底
                                 log.error("JetStream MANUAL listener '" + id + "' threw exception "
                                         + "(stream='" + session.stream + "', durable='" + session.durable
@@ -1638,15 +1741,20 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                                         + ", deliveredCount=" + deliveredCount
                                         + ", acknowledged=" + (acknowledgment != null && acknowledgment.isAcknowledged())
                                         + ")", error);
-                            } else if (acknowledgment != null && !acknowledgment.isAcknowledged()) {
-                                log.warn("JetStream MANUAL listener '" + id + "' returned without acknowledging message "
-                                        + "(stream='" + session.stream + "', durable='" + session.durable
-                                        + "', streamSequence=" + streamSequence
-                                        + ", deliveredCount=" + deliveredCount + "); NOT auto-acknowledging");
+                            } else {
+                                recordConsumeOnce("success");
+                                if (acknowledgment != null && !acknowledgment.isAcknowledged()) {
+                                    metricsRecorder.recordJetStreamAck(id, session.stream, session.durable, "unacknowledged");
+                                    log.warn("JetStream MANUAL listener '" + id + "' returned without acknowledging message "
+                                            + "(stream='" + session.stream + "', durable='" + session.durable
+                                            + "', streamSequence=" + streamSequence
+                                            + ", deliveredCount=" + deliveredCount + "); NOT auto-acknowledging");
+                                }
                             }
                             releaseSlotOnce();
                         },
                         argError -> {
+                            recordConsumeOnce("error");
                             // 进入业务方法前的反序列化/参数解析失败按不可重试错误执行 term()
                             log.error("JetStream MANUAL listener '" + id
                                     + "' failed to resolve method arguments; sending TERM "
@@ -1658,6 +1766,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                                     acknowledgment.term();
                                 } else if (!isExpiredOrRevoked()) {
                                     message.term();
+                                    metricsRecorder.recordJetStreamAck(id, session.stream, session.durable, "term");
                                 }
                             } catch (RuntimeException ex) {
                                 log.error("JetStream MANUAL listener '" + id
@@ -1683,8 +1792,18 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                 interrupted = true;
             }
             boolean ackRevoked = acknowledgment != null && acknowledgment.revoke();
+            if (started) {
+                recordConsumeOnce("revoked");
+            }
             releaseSlotOnce();
             return stateChanged || ackRevoked || interrupted;
+        }
+
+        private void recordConsumeOnce(String outcome) {
+            if (consumeRecorded.compareAndSet(false, true)) {
+                long elapsed = started ? System.nanoTime() - startNanos : 0L;
+                metricsRecorder.recordJetStreamConsume(id, session.stream, session.durable, "manual", outcome, elapsed);
+            }
         }
 
         @Override

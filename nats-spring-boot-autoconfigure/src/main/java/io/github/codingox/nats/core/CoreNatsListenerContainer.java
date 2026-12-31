@@ -31,6 +31,7 @@ import io.github.codingox.nats.exception.NatsSerializationException;
 import io.github.codingox.nats.listener.support.ListenerInvocationMode;
 import io.github.codingox.nats.listener.support.ManagedListenerContainer;
 import io.github.codingox.nats.listener.support.NatsListenerMethodInvoker;
+import io.github.codingox.nats.observability.NatsMetricsRecorder;
 import io.nats.client.Connection;
 import io.nats.client.Dispatcher;
 import io.nats.client.Message;
@@ -81,6 +82,7 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
     @Nullable
     private final ResponderReplyWriter replyWriter;
     private final ScheduledExecutorService timeoutScheduler;
+    private final NatsMetricsRecorder metricsRecorder;
 
     private final ReentrantLock lifecycleLock = new ReentrantLock();
     private final Condition idleCondition = lifecycleLock.newCondition();
@@ -102,6 +104,26 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
             NatsListenerMethodInvoker invoker,
             @Nullable ResponderReplyWriter replyWriter,
             ScheduledExecutorService timeoutScheduler) {
+        this(id, subject, queueGroup, mode, autoStartup, concurrency, maxPendingTasks,
+                asyncTimeout, defaultStopTimeout, connection, invoker, replyWriter,
+                timeoutScheduler, NatsMetricsRecorder.noop());
+    }
+
+    public CoreNatsListenerContainer(
+            String id,
+            String subject,
+            @Nullable String queueGroup,
+            ListenerInvocationMode mode,
+            boolean autoStartup,
+            int concurrency,
+            int maxPendingTasks,
+            @Nullable Duration asyncTimeout,
+            Duration defaultStopTimeout,
+            Connection connection,
+            NatsListenerMethodInvoker invoker,
+            @Nullable ResponderReplyWriter replyWriter,
+            ScheduledExecutorService timeoutScheduler,
+            @Nullable NatsMetricsRecorder metricsRecorder) {
         if (!StringUtils.hasText(id)) {
             throw new IllegalArgumentException("id must not be blank");
         }
@@ -140,6 +162,7 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
         this.invoker = Objects.requireNonNull(invoker, "invoker must not be null");
         this.replyWriter = replyWriter;
         this.timeoutScheduler = Objects.requireNonNull(timeoutScheduler, "timeoutScheduler must not be null");
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : NatsMetricsRecorder.noop();
     }
 
     @Override
@@ -353,6 +376,7 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
 
     private void handleQueueFull(Session session, Message message) {
         long dropped = session.droppedCount.incrementAndGet();
+        metricsRecorder.recordCoreOverload(id, modeTag());
         if (isResponder()) {
             if (shouldLogDrop(session)) {
                 log.warn("Core NATS Responder 等待队列已满，立即回包 SERVICE_UNAVAILABLE [id=" + id
@@ -468,6 +492,10 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
         return mode == ListenerInvocationMode.CORE_RESPONDER;
     }
 
+    private String modeTag() {
+        return isResponder() ? "responder" : "listener";
+    }
+
     /**
      * 单次启动会话的隔离运行态，避免 {@code stop -> start} 重启后残留旧队列或旧执行器。
      */
@@ -499,6 +527,8 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
         private final Message message;
         private final AtomicBoolean settled = new AtomicBoolean(false);
         private final AtomicBoolean cancelledByContainer = new AtomicBoolean(false);
+        private volatile boolean started;
+        private volatile long startNanos;
         @Nullable
         private volatile Thread workerThread;
         @Nullable
@@ -517,6 +547,8 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
             if (settled.get()) {
                 return;
             }
+            this.startNanos = System.nanoTime();
+            this.started = true;
             CompletableFuture<?> future;
             try {
                 future = invoker.invoke(message, null, (result, error) -> {
@@ -596,6 +628,7 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
                     replyWriter.writeError(message.getSubject(), message, message.getReplyTo(), timeoutEx);
                 }
             } finally {
+                recordConsume("timeout");
                 releaseSlot();
             }
         }
@@ -631,6 +664,9 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
             if (thread != null) {
                 thread.interrupt();
             }
+            if (started) {
+                recordConsume("aborted");
+            }
             releaseSlot();
             return true;
         }
@@ -644,11 +680,13 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
                 return;
             }
             cancelTimeoutTimer();
+            String outcome = "success";
             try {
                 if (isResponder()) {
                     try {
                         replyWriter.writeSuccess(message.getReplyTo(), result);
                     } catch (Throwable encodeEx) {
+                        outcome = "error";
                         // 区分服务端响应编码失败与客户端请求解码失败，避免默认处理器误映射为 INVALID_REQUEST
                         Throwable mapped = (encodeEx instanceof NatsSerializationException
                                 || encodeEx instanceof IllegalArgumentException)
@@ -659,6 +697,7 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
                     }
                 }
             } finally {
+                recordConsume(outcome);
                 releaseSlot();
             }
         }
@@ -680,8 +719,14 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
                             + ", subject=" + message.getSubject() + "]", error);
                 }
             } finally {
+                recordConsume("error");
                 releaseSlot();
             }
+        }
+
+        private void recordConsume(String outcome) {
+            long elapsed = started ? System.nanoTime() - startNanos : 0L;
+            metricsRecorder.recordCoreConsume(id, modeTag(), outcome, elapsed);
         }
 
         private void cancelTimeoutTimer() {

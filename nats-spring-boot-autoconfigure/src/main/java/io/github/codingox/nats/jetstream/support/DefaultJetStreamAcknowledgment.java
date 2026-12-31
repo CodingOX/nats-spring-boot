@@ -8,9 +8,11 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 import io.github.codingox.nats.jetstream.JetStreamAcknowledgment;
 import io.nats.client.Message;
+import org.springframework.lang.Nullable;
 
 /**
  * {@link JetStreamAcknowledgment} 默认实现，强制单次终态语义并支持停机超时撤销。
@@ -28,30 +30,42 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
 
     private final Message message;
     private final BooleanSupplier externalRevoked;
+    @Nullable
+    private final Consumer<String> ackOutcomeCallback;
     private final ReentrantLock lock = new ReentrantLock();
     private final AtomicBoolean revokedRequested = new AtomicBoolean(false);
     private volatile State state = State.ACTIVE;
 
     public DefaultJetStreamAcknowledgment(Message message) {
-        this(message, () -> false);
+        this(message, () -> false, null);
     }
 
     /**
      * 构造支持外部撤销状态（如会话优雅停机宽限期过期）联动的确认句柄。
      */
     public DefaultJetStreamAcknowledgment(Message message, BooleanSupplier externalRevoked) {
+        this(message, externalRevoked, null);
+    }
+
+    /**
+     * 构造支持外部撤销状态及终态动作观测回调的确认句柄。
+     */
+    public DefaultJetStreamAcknowledgment(Message message,
+                                          BooleanSupplier externalRevoked,
+                                          @Nullable Consumer<String> ackOutcomeCallback) {
         this.message = Objects.requireNonNull(message, "message must not be null");
         this.externalRevoked = Objects.requireNonNull(externalRevoked, "externalRevoked must not be null");
+        this.ackOutcomeCallback = ackOutcomeCallback;
     }
 
     @Override
     public void ack() {
-        executeTerminal(message::ack);
+        executeTerminal("ack", message::ack);
     }
 
     @Override
     public void nak() {
-        executeTerminal(message::nak);
+        executeTerminal("nak", message::nak);
     }
 
     @Override
@@ -60,12 +74,12 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
         if (delay == null || delay.isZero() || delay.isNegative()) {
             throw new IllegalArgumentException("delay must be a positive duration, got: " + delay);
         }
-        executeTerminal(() -> message.nakWithDelay(delay));
+        executeTerminal("nak_delay", () -> message.nakWithDelay(delay));
     }
 
     @Override
     public void term() {
-        executeTerminal(message::term);
+        executeTerminal("term", message::term);
     }
 
     @Override
@@ -112,17 +126,27 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
         return revokedRequested.compareAndSet(false, true);
     }
 
-    private void executeTerminal(Runnable action) {
+    private void executeTerminal(String actionName, Runnable action) {
+        boolean transitioned = false;
         lock.lock();
         try {
             ensureActiveLocked();
             action.run();
             state = State.TERMINAL;
+            transitioned = true;
         } finally {
             try {
                 syncRevokedStateLocked();
             } finally {
                 lock.unlock();
+            }
+        }
+        // 在锁外执行观测回调并隔离异常，确保不影响终态语义也不持有确认锁
+        if (transitioned && ackOutcomeCallback != null) {
+            try {
+                ackOutcomeCallback.accept(actionName);
+            } catch (RuntimeException ignored) {
+                // 观测回调异常绝不破坏已完成的 ACK/NAK/TERM 终态
             }
         }
     }
