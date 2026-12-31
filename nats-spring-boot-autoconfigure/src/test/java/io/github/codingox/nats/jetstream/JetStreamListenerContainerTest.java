@@ -1928,6 +1928,148 @@ class JetStreamListenerContainerTest {
         container.stop(Duration.ofSeconds(2));
     }
 
+    @Test
+    void shutdownDoesNotHangWhenBufferedInProgressBlocksAckLock() throws Exception {
+        // 切片 1 (P1): 缓冲消息 performInProgress() 不可中断阻塞 ackLock 时，stop() 必须在有界预算内返回而非卡死
+        CountDownLatch m1Started = new CountDownLatch(1);
+        CountDownLatch m2InProgressEntered = new CountDownLatch(1);
+        CountDownLatch releaseInProgress = new CountDownLatch(1);
+        CompletableFuture<Void> m1Gate = new CompletableFuture<>();
+
+        class BlockingHandler {
+            CompletableFuture<Void> handle(String payload) {
+                if ("m1".equals(payload)) {
+                    m1Started.countDown();
+                    return m1Gate;
+                }
+                return CompletableFuture.completedFuture(null);
+            }
+        }
+
+        FakePullFetchSource source = new FakePullFetchSource();
+        Message m1 = mockJsMessage("order.created", "m1", 1, 1);
+        Message m2 = mockJsMessage("order.created", "m2", 2, 1);
+        org.mockito.Mockito.doAnswer(inv -> {
+            m2InProgressEntered.countDown();
+            long end = System.currentTimeMillis() + 3000;
+            while (releaseInProgress.getCount() > 0 && System.currentTimeMillis() < end) {
+                try {
+                    releaseInProgress.await(100, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException ignored) {
+                    // 故意忽略中断，模拟底层 socket 网络 I/O 不可中断阻塞
+                }
+            }
+            return null;
+        }).when(m2).inProgress();
+        source.enqueue(m1, m2);
+
+        JetStreamListenerContainer container = buildContainer(
+                "buffered-acklock-hang",
+                new BlockingHandler(),
+                "handle",
+                AckMode.AUTO,
+                1,
+                2,
+                true,
+                Duration.ofSeconds(5),
+                Duration.ofMillis(250),
+                consumerConfig(Duration.ofMillis(300), 5),
+                source,
+                mock(JetStreamResourceManager.class),
+                defaultHandler(),
+                mockConnectedConnection());
+
+        container.start();
+        assertThat(m1Started.await(3, TimeUnit.SECONDS)).isTrue();
+        assertThat(source.waitForDelivered(2, 3000)).isTrue();
+        assertThat(m2InProgressEntered.await(3, TimeUnit.SECONDS)).isTrue();
+
+        long stopBegin = System.currentTimeMillis();
+        container.stop(Duration.ofMillis(250));
+        long elapsed = System.currentTimeMillis() - stopBegin;
+
+        releaseInProgress.countDown();
+        assertThat(elapsed).isLessThan(1500);
+        assertThat(container.isRunning()).isFalse();
+        assertThat(container.isStopping()).isFalse();
+        verify(m2, never()).nak();
+    }
+
+    @Test
+    void manualShutdownAndConnectionClosedDoNotHangWhileInProgressHoldsAckLock() throws Exception {
+        // 切片 2 (P1): MANUAL 监听器在 ack.inProgress() 不可中断阻塞时，stop() 与 CLOSED 收尾均不得滞留 STOPPING
+        for (boolean closeConnection : List.of(false, true)) {
+            CountDownLatch inProgressEntered = new CountDownLatch(1);
+            CountDownLatch releaseInProgress = new CountDownLatch(1);
+            AtomicReference<JetStreamAcknowledgment> capturedAck = new AtomicReference<>();
+
+            class ManualRenewBlockingHandler {
+                void handle(String payload, JetStreamAcknowledgment ack) {
+                    capturedAck.set(ack);
+                    ack.inProgress();
+                }
+            }
+
+            Connection conn = mock(Connection.class);
+            AtomicReference<Connection.Status> status = new AtomicReference<>(Connection.Status.CONNECTED);
+            when(conn.getStatus()).thenAnswer(inv -> status.get());
+
+            FakePullFetchSource source = new FakePullFetchSource();
+            Message msg = mockJsMessage("order.created", "manual-block", 1, 1);
+            org.mockito.Mockito.doAnswer(inv -> {
+                inProgressEntered.countDown();
+                long end = System.currentTimeMillis() + 3000;
+                while (releaseInProgress.getCount() > 0 && System.currentTimeMillis() < end) {
+                    try {
+                        releaseInProgress.await(100, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException ignored) {
+                        // 故意忽略中断，模拟底层网络 I/O 卡住
+                    }
+                }
+                return null;
+            }).when(msg).inProgress();
+            source.enqueue(msg);
+
+            JetStreamListenerContainer container = buildContainer(
+                    closeConnection ? "manual-closed-hang" : "manual-stop-hang",
+                    new ManualRenewBlockingHandler(),
+                    "handle",
+                    AckMode.MANUAL,
+                    1,
+                    1,
+                    false,
+                    Duration.ofSeconds(5),
+                    Duration.ofMillis(200),
+                    consumerConfig(Duration.ofSeconds(30), 5),
+                    source,
+                    mock(JetStreamResourceManager.class),
+                    defaultHandler(),
+                    conn);
+
+            container.start();
+            assertThat(inProgressEntered.await(3, TimeUnit.SECONDS)).isTrue();
+
+            long begin = System.currentTimeMillis();
+            if (closeConnection) {
+                status.set(Connection.Status.CLOSED);
+                long deadline = begin + 1500;
+                while ((container.isRunning() || container.isStopping()) && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(20);
+                }
+            } else {
+                container.stop(Duration.ofMillis(200));
+            }
+            long elapsed = System.currentTimeMillis() - begin;
+            releaseInProgress.countDown();
+
+            assertThat(elapsed).isLessThan(1500);
+            assertThat(container.isRunning()).isFalse();
+            assertThat(container.isStopping()).isFalse();
+            assertThatThrownBy(() -> capturedAck.get().ack()).isInstanceOf(IllegalStateException.class);
+            verify(msg, never()).ack();
+        }
+    }
+
     private JetStreamListenerContainer buildContainer(
             String id,
             Object target,

@@ -386,7 +386,13 @@ class JetStreamListenerIntegrationTest {
 
                     CompletableFuture<Void> stopFuture = CompletableFuture.runAsync(registry::stopAll);
 
-                    // 等待宽限期内两条消息均正常完成并 ACK，验证未触发 MAX_DELIVERIES Advisory
+                    // 等待容器真实进入 STOPPING（isRunning(id) 转为 false 且 stopFuture 尚未完成）
+                    String listenerId = registry.getListenerIds().iterator().next();
+                    awaitCondition(3000, () -> !registry.isRunning(listenerId));
+                    assertThat(stopFuture).isNotDone();
+                    Thread.sleep(80);
+
+                    // 放行宽限期内第 1 条消息，验证第 2 条最后投递在宽限期内完成且未触发 MAX_DELIVERIES Advisory
                     lastGraceBean.firstGate.complete(null);
                     stopFuture.get(5, TimeUnit.SECONDS);
                     assertThat(lastGraceBean.firstFinished).isTrue();

@@ -5,6 +5,7 @@ package io.github.codingox.nats.jetstream.support;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 
@@ -28,6 +29,7 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
     private final Message message;
     private final BooleanSupplier externalRevoked;
     private final ReentrantLock lock = new ReentrantLock();
+    private final AtomicBoolean revokedRequested = new AtomicBoolean(false);
     private volatile State state = State.ACTIVE;
 
     public DefaultJetStreamAcknowledgment(Message message) {
@@ -73,6 +75,10 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
             ensureActiveLocked();
             message.inProgress();
         } finally {
+            // 在释放锁前同步落盘并发期间到达的非阻塞撤销请求
+            if (state == State.ACTIVE && (revokedRequested.get() || externalRevoked.getAsBoolean())) {
+                state = State.REVOKED;
+            }
             lock.unlock();
         }
     }
@@ -83,19 +89,27 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
     }
 
     /**
-     * 优雅停机超时等场景下撤销手动确认资格；仅从 {@code ACTIVE} 转入 {@code REVOKED} 时返回 {@code true}。
+     * 优雅停机超时等场景下非阻塞撤销手动确认资格；绝不等待持锁中的网络 I/O（如 {@code inProgress()}）。
+     * 仅首次从有效态发起撤销时返回 {@code true}。
      */
     public boolean revoke() {
-        lock.lock();
-        try {
-            if (state != State.ACTIVE) {
-                return false;
+        if (lock.tryLock()) {
+            try {
+                if (state != State.ACTIVE) {
+                    return false;
+                }
+                revokedRequested.set(true);
+                state = State.REVOKED;
+                return true;
+            } finally {
+                lock.unlock();
             }
-            state = State.REVOKED;
-            return true;
-        } finally {
-            lock.unlock();
         }
+        // 锁被网络 I/O 占用时无阻塞置位，确保后续确认/续期立即感知撤销且不卡死停机
+        if (state == State.TERMINAL) {
+            return false;
+        }
+        return revokedRequested.compareAndSet(false, true);
     }
 
     private void executeTerminal(Runnable action) {
@@ -110,7 +124,7 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
     }
 
     private void ensureActiveLocked() {
-        if (state == State.ACTIVE && externalRevoked.getAsBoolean()) {
+        if (state == State.ACTIVE && (revokedRequested.get() || externalRevoked.getAsBoolean())) {
             state = State.REVOKED;
         }
         if (state == State.TERMINAL) {

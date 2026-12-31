@@ -130,4 +130,33 @@ class DefaultJetStreamAcknowledgmentTest {
         assertThat(ack.isAcknowledged()).isFalse();
         assertThat(ack.revoke()).isFalse();
     }
+
+    @Test
+    void revokeDoesNotBlockWhileInProgressHoldsLockAndBlocksSubsequentAck() throws Exception {
+        Message message = mock(Message.class);
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(inv -> {
+            entered.countDown();
+            release.await(3, java.util.concurrent.TimeUnit.SECONDS);
+            return null;
+        }).when(message).inProgress();
+
+        DefaultJetStreamAcknowledgment ack = new DefaultJetStreamAcknowledgment(message);
+        Thread worker = Thread.ofVirtual().start(ack::inProgress);
+        assertThat(entered.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+
+        long start = System.currentTimeMillis();
+        assertThat(ack.revoke()).isTrue();
+        assertThat(System.currentTimeMillis() - start).isLessThan(300);
+        assertThat(ack.revoke()).isFalse();
+
+        release.countDown();
+        worker.join(2000);
+
+        assertThatThrownBy(ack::ack)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("revoked");
+        verify(message, never()).ack();
+    }
 }

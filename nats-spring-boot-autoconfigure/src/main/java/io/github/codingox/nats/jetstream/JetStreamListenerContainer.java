@@ -68,6 +68,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
     private static final Duration DEFAULT_FETCH_EXPIRES = Duration.ofSeconds(2);
     private static final Duration MIN_FETCH_EXPIRES = Duration.ofSeconds(1);
     private static final Duration CREDIT_POLL_TIMEOUT = Duration.ofMillis(200);
+    private static final long BUFFERED_NAK_LOCK_BUDGET_NANOS = TimeUnit.MILLISECONDS.toNanos(200);
     private static final long INITIAL_BACKOFF_MILLIS = 100L;
     private static final long MAX_BACKOFF_MILLIS = 2000L;
     private static final int ERR_CONSUMER_NOT_FOUND = 10014;
@@ -347,7 +348,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         }
 
         for (TrackedDelivery delivery : bufferedToNak) {
-            delivery.dropAndNakSafely("graceful-shutdown");
+            delivery.dropAndNakSafely("graceful-shutdown", Math.max(0L, deadlineNanos - System.nanoTime()));
             session.ledger.onBufferedMessageDiscarded();
         }
 
@@ -725,7 +726,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             }
             case NAK_NOW -> {
                 if (connection.getStatus() != Connection.Status.CLOSED) {
-                    delivery.dropAndNakSafely("shutdown-boundary");
+                    delivery.dropAndNakSafely("shutdown-boundary", BUFFERED_NAK_LOCK_BUDGET_NANOS);
                 } else {
                     delivery.cancelBufferedOnDrop();
                 }
@@ -999,7 +1000,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
 
         void cancelBufferedOnDrop();
 
-        void dropAndNakSafely(String reason);
+        void dropAndNakSafely(String reason, long lockWaitBudgetNanos);
 
         void onSubmitRejected();
 
@@ -1039,6 +1040,8 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         private volatile CompletableFuture<?> asyncFuture;
         @Nullable
         private volatile Thread syncWorkerThread;
+        @Nullable
+        private volatile Thread renewalThread;
 
         private AutoDelivery(Session session, Message message, ConsumerConfiguration consumerConfig) {
             this.session = session;
@@ -1193,6 +1196,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             if (!ackLock.tryLock()) {
                 return;
             }
+            renewalThread = Thread.currentThread();
             try {
                 if (deliveryState.get() != DeliveryState.ACTIVE) {
                     return;
@@ -1207,6 +1211,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                         + "', streamSequence=" + streamSequence + ", deliveredCount=" + deliveredCount
                         + "): " + ex.getMessage());
             } finally {
+                renewalThread = null;
                 ackLock.unlock();
             }
 
@@ -1247,13 +1252,32 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         public void cancelBufferedOnDrop() {
             deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.REVOKED);
             cancelTimers();
+            Thread rt = this.renewalThread;
+            if (rt != null && rt != Thread.currentThread()) {
+                rt.interrupt();
+            }
         }
 
         @Override
-        public void dropAndNakSafely(String reason) {
+        public void dropAndNakSafely(String reason, long lockWaitBudgetNanos) {
             cancelBufferedOnDrop();
-            // 持 ackLock 与可能已在途执行的 performInProgress() 串行化，防止乱序或并发 NAK
-            ackLock.lock();
+            // 限时获取 ackLock 与可能已在途执行的 performInProgress() 串行化，超时则跳过 NAK 防卡死停机
+            boolean locked;
+            try {
+                locked = lockWaitBudgetNanos > 0L
+                        ? ackLock.tryLock(lockWaitBudgetNanos, TimeUnit.NANOSECONDS)
+                        : ackLock.tryLock();
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                locked = false;
+            }
+            if (!locked) {
+                log.warn("JetStream listener '" + id + "' skipped buffered NAK (" + reason
+                        + ") because ackLock remained busy beyond shutdown budget; relying on server ackWait redelivery "
+                        + "(stream='" + session.stream + "', durable='" + session.durable
+                        + "', streamSequence=" + streamSequence + ", deliveredCount=" + deliveredCount + ")");
+                return;
+            }
             try {
                 nakSafely(session, message, reason);
             } finally {
@@ -1264,7 +1288,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         @Override
         public void onSubmitRejected() {
             if (!session.graceExpired && !isLastDelivery(session, message)) {
-                dropAndNakSafely("executor-rejected");
+                dropAndNakSafely("executor-rejected", BUFFERED_NAK_LOCK_BUDGET_NANOS);
             } else {
                 cancelBufferedOnDrop();
             }
@@ -1584,13 +1608,14 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         @Override
         public boolean onShutdownExpired() {
             boolean stateChanged = revoked.compareAndSet(false, true);
-            boolean ackRevoked = acknowledgment != null && acknowledgment.revoke();
+            // 先中断可能阻塞在网络 I/O 上的业务线程，再执行非阻塞 revoke()，避免停机与 CLOSED 清理滞留 STOPPING
             Thread worker = this.workerThread;
             boolean interrupted = false;
             if (worker != null && worker != Thread.currentThread()) {
                 worker.interrupt();
                 interrupted = true;
             }
+            boolean ackRevoked = acknowledgment != null && acknowledgment.revoke();
             releaseSlotOnce();
             return stateChanged || ackRevoked || interrupted;
         }
@@ -1604,7 +1629,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         }
 
         @Override
-        public void dropAndNakSafely(String reason) {
+        public void dropAndNakSafely(String reason, long lockWaitBudgetNanos) {
             cancelBufferedOnDrop();
             nakSafely(session, message, reason);
         }
@@ -1612,7 +1637,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         @Override
         public void onSubmitRejected() {
             if (!session.graceExpired && !isLastDelivery(session, message)) {
-                dropAndNakSafely("executor-rejected");
+                dropAndNakSafely("executor-rejected", BUFFERED_NAK_LOCK_BUDGET_NANOS);
             } else {
                 cancelBufferedOnDrop();
             }
