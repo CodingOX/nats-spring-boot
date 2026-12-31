@@ -1,3 +1,5 @@
 io.github.codingox.nats.autoconfigure.NatsCodecAutoConfiguration
+io.github.codingox.nats.autoconfigure.NatsMetricsAutoConfiguration
 io.github.codingox.nats.autoconfigure.NatsAutoConfiguration
 io.github.codingox.nats.autoconfigure.JetStreamAutoConfiguration
+io.github.codingox.nats.autoconfigure.NatsHealthIndicatorAutoConfiguration

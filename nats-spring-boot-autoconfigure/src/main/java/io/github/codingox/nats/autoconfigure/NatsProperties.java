@@ -42,6 +42,7 @@ public class NatsProperties {
     private final Shutdown shutdown = new Shutdown();
     private final Core core = new Core();
     private final JetStream jetstream = new JetStream();
+    private final Metrics metrics = new Metrics();
 
     public boolean isEnabled() {
         return enabled;
@@ -110,6 +111,10 @@ public class NatsProperties {
 
     public JetStream getJetstream() {
         return jetstream;
+    }
+
+    public Metrics getMetrics() {
+        return metrics;
     }
 
     /**
@@ -584,6 +589,22 @@ public class NatsProperties {
 
         public void setMaxDelay(Duration maxDelay) {
             this.maxDelay = maxDelay;
+        }
+    }
+
+    /**
+     * 可观测性指标配置。
+     */
+    public static class Metrics {
+        /** 是否启用 Micrometer 指标采集（仅在类路径存在 MeterRegistry 且容器存在 Bean 时生效） */
+        private boolean enabled = true;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
         }
     }
 }
