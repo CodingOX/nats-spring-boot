@@ -11,8 +11,10 @@ import io.github.codingox.nats.annotation.JetStreamListener;
 import io.github.codingox.nats.codec.NatsMessageCodec;
 import io.github.codingox.nats.exception.JetStreamException;
 import io.github.codingox.nats.exception.NatsConfigurationException;
+import io.github.codingox.nats.jetstream.DefaultJetStreamFailureHandler;
 import io.github.codingox.nats.jetstream.DefaultJetStreamTemplate;
 import io.github.codingox.nats.jetstream.JetStreamConsumerCustomizer;
+import io.github.codingox.nats.jetstream.JetStreamFailureHandler;
 import io.github.codingox.nats.jetstream.JetStreamResourceManager;
 import io.github.codingox.nats.jetstream.JetStreamStreamResolver;
 import io.github.codingox.nats.jetstream.JetStreamTemplate;
@@ -133,6 +135,22 @@ public class JetStreamAutoConfiguration {
                     environment,
                     streamResolver,
                     customizersProvider.orderedStream().toList());
+        }
+
+        @Bean
+        @Lazy
+        @ConditionalOnMissingBean(JetStreamFailureHandler.class)
+        public JetStreamFailureHandler jetStreamFailureHandler(NatsProperties properties) {
+            return new DefaultJetStreamFailureHandler(properties.getJetstream().getConsumer().getRetry());
+        }
+
+        /**
+         * 声明为 {@code static}，避免注册 BeanPostProcessor 时过早初始化配置类。
+         */
+        @Bean
+        @ConditionalOnMissingBean
+        public static NatsJetStreamListenerAnnotationBeanPostProcessor natsJetStreamListenerAnnotationBeanPostProcessor() {
+            return new NatsJetStreamListenerAnnotationBeanPostProcessor();
         }
     }
 

@@ -70,6 +70,8 @@ class JetStreamAutoConfigurationTest {
                     assertThat(context.containsBeanDefinition("jetStreamTemplate")).isTrue();
                     assertThat(context.containsBeanDefinition("jetStreamStreamResolver")).isTrue();
                     assertThat(context.containsBeanDefinition("jetStreamResourceManager")).isTrue();
+                    assertThat(context.containsBeanDefinition("jetStreamFailureHandler")).isTrue();
+                    assertThat(context.containsBeanDefinition("natsJetStreamListenerAnnotationBeanPostProcessor")).isTrue();
                     verify(mockConnection, never()).jetStream(any(JetStreamOptions.class));
                     verify(mockConnection, never()).jetStreamManagement(any(JetStreamOptions.class));
                 });
