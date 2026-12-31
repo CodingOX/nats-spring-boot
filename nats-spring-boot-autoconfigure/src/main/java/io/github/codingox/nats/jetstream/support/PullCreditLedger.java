@@ -3,6 +3,8 @@
 
 package io.github.codingox.nats.jetstream.support;
 
+import java.time.Duration;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -54,6 +56,35 @@ public final class PullCreditLedger {
         try {
             while (!stopped && availableLocked() <= 0) {
                 creditAvailable.await();
+            }
+            if (stopped) {
+                return 0;
+            }
+            int available = availableLocked();
+            int batch = maxBatchCap > 0 ? Math.min(available, maxBatchCap) : available;
+            inFlightPullRequested += batch;
+            return batch;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * 限时阻塞等待可用拉取额度并原子预占，用于避免满 {@code prefetch} 时永久阻塞而无法感知连接关闭等外部状态变化。
+     *
+     * @param maxBatchCap 单次 Pull 最大批量上限（{@code <= 0} 表示不额外限制）
+     * @param waitTimeout 单次最长等待时长
+     * @return {@code > 0} 为实际预占的 Pull 批量；{@code 0} 表示账本已停止；{@code -1} 表示等待超时仍无可用额度
+     */
+    public int awaitPullBatch(int maxBatchCap, Duration waitTimeout) throws InterruptedException {
+        long remainingNanos = waitTimeout != null ? Math.max(0L, waitTimeout.toNanos()) : 0L;
+        lock.lock();
+        try {
+            while (!stopped && availableLocked() <= 0) {
+                if (remainingNanos <= 0L) {
+                    return -1;
+                }
+                remainingNanos = creditAvailable.awaitNanos(remainingNanos);
             }
             if (stopped) {
                 return 0;

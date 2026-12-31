@@ -3,6 +3,7 @@
 
 package io.github.codingox.nats.jetstream.support;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -254,6 +255,29 @@ class PullCreditLedgerTest {
         assertThat(violated).isFalse();
         assertThat(completed.get()).isEqualTo(totalMessages);
         assertThat(ledger.isIdle()).isTrue();
+    }
+
+    @Test
+    void timedAwaitPullBatchReturnsMinusOneOnTimeoutZeroOnStopAndBatchWhenAvailable() throws Exception {
+        PullCreditLedger ledger = new PullCreditLedger(1, 1);
+
+        assertThat(ledger.awaitPullBatch(1, Duration.ofMillis(50))).isEqualTo(1);
+        ledger.onMessageReceived();
+        ledger.onPullCompleted(0);
+        assertThat(ledger.tryAcquireExecutionSlot()).isTrue();
+
+        // 满额且无释放时必须在超时后返回 -1，且不破坏已有占用计数
+        assertThat(ledger.awaitPullBatch(1, Duration.ofMillis(50))).isEqualTo(-1);
+        assertThat(ledger.getOccupiedCount()).isEqualTo(1);
+
+        // 释放槽位后立即返回可用批量
+        ledger.onTaskCompleted();
+        assertThat(ledger.awaitPullBatch(1, Duration.ofSeconds(1))).isEqualTo(1);
+        ledger.onPullCompleted(1);
+
+        // 停止后立即返回 0
+        ledger.stop();
+        assertThat(ledger.awaitPullBatch(1, Duration.ofSeconds(1))).isZero();
     }
 
     private static void checkInvariants(

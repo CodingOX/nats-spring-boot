@@ -370,7 +370,13 @@ class JetStreamListenerIntegrationTest {
                     JetStreamTemplate template = context.getBean(JetStreamTemplate.class);
                     JetStream js = context.getBean(JetStream.class);
                     JetStreamManagement jsm = context.getBean(JetStreamManagement.class);
+                    Connection conn = context.getBean(Connection.class);
                     NatsListenerEndpointRegistry registry = context.getBean(NatsListenerEndpointRegistry.class);
+
+                    // 订阅 MAX_DELIVERIES Advisory：若最后投递被误 NAK，maxDeliver=1 会立刻触发 Advisory
+                    io.nats.client.Subscription advisorySub = conn.subscribe(
+                            "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.IT_SD_LASTGRACE.d_sd_lastgrace");
+                    conn.flush(Duration.ofSeconds(2));
 
                     template.publish("it.sd.lastgrace", new OrderPayload("in-flight", 1));
                     template.publish("it.sd.lastgrace", new OrderPayload("buffered-last", 2));
@@ -380,19 +386,17 @@ class JetStreamListenerIntegrationTest {
 
                     CompletableFuture<Void> stopFuture = CompletableFuture.runAsync(registry::stopAll);
 
-                    // 最后一次投递不得被主动 NAK，外部消费者短时间探针应取不到消息
-                    ConsumerContext probeCtx = js.getConsumerContext("IT_SD_LASTGRACE", "d_sd_lastgrace");
-                    try (FetchConsumer fetch = probeCtx.fetch(
-                            FetchConsumeOptions.builder().maxMessages(1).expiresIn(1000).build())) {
-                        assertThat(fetch.nextMessage()).isNull();
-                    }
-
+                    // 等待宽限期内两条消息均正常完成并 ACK，验证未触发 MAX_DELIVERIES Advisory
                     lastGraceBean.firstGate.complete(null);
                     stopFuture.get(5, TimeUnit.SECONDS);
                     assertThat(lastGraceBean.firstFinished).isTrue();
                     assertThat(lastGraceBean.lastFinished).isTrue();
-                    awaitCondition(4000, () -> jsm.getConsumerInfo("IT_SD_LASTGRACE", "d_sd_lastgrace")
-                            .getNumAckPending() == 0);
+                    awaitCondition(4000, () -> {
+                        var info = jsm.getConsumerInfo("IT_SD_LASTGRACE", "d_sd_lastgrace");
+                        return info.getNumAckPending() == 0 && info.getAckFloor().getStreamSequence() == 2;
+                    });
+                    assertThat(advisorySub.nextMessage(Duration.ofMillis(500))).isNull();
+                    advisorySub.unsubscribe();
                 });
 
         // 场景 B：宽限期耗尽 -> 未启动最后投递放弃且不 ACK/NAK（打印结构化 ERROR），在途超时撤销不 ACK

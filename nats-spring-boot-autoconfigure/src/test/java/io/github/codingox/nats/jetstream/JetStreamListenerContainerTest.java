@@ -1129,14 +1129,22 @@ class JetStreamListenerContainerTest {
     void bufferedMessageExpiredByMaxDurationIsDiscardedWithoutInvokeOrAck() throws Exception {
         // 切片 2b (P1): 滞留 pendingQueue 期间触发 maxDuration 超时，必须停止续期、释放缓冲额度、永不调用业务或 ACK/NAK
         CountDownLatch firstStarted = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
         AtomicBoolean secondInvoked = new AtomicBoolean(false);
         AtomicInteger secondRenewals = new AtomicInteger();
 
         class SlowHandler {
-            void handle(String payload) throws InterruptedException {
+            void handle(String payload) {
                 if ("m1".equals(payload)) {
                     firstStarted.countDown();
-                    Thread.sleep(650);
+                    long end = System.currentTimeMillis() + 5000;
+                    while (releaseFirst.getCount() > 0 && System.currentTimeMillis() < end) {
+                        try {
+                            releaseFirst.await(100, TimeUnit.MILLISECONDS);
+                        } catch (InterruptedException ignored) {
+                            // 不可中断等待，确保 m2 在过期前不会被提前释槽派发
+                        }
+                    }
                     return;
                 }
                 secondInvoked.set(true);
@@ -1172,10 +1180,12 @@ class JetStreamListenerContainerTest {
         assertThat(firstStarted.await(3, TimeUnit.SECONDS)).isTrue();
         assertThat(source.waitForDelivered(2, 3000)).isTrue();
 
-        Thread.sleep(800);
+        Thread.sleep(600);
         int renewalsAfterExpire = secondRenewals.get();
         Thread.sleep(250);
         assertThat(secondRenewals.get()).isEqualTo(renewalsAfterExpire);
+        releaseFirst.countDown();
+        Thread.sleep(150);
         assertThat(secondInvoked).isFalse();
         verify(m1, never()).ack();
         verify(m2, never()).ack();
@@ -1510,6 +1520,412 @@ class JetStreamListenerContainerTest {
 
         container.stop(Duration.ofSeconds(2));
         assertThat(container.isRunning()).isFalse();
+    }
+
+    @Test
+    void manualBlockedFullPrefetchStopsWhenConnectionCloses() throws Exception {
+        // 切片 A (P0): prefetch=1 满额且 MANUAL 永久阻塞时，connection CLOSED 后仍须及时退出 RUNNING 并撤销句柄
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicReference<JetStreamAcknowledgment> capturedAck = new AtomicReference<>();
+
+        class StuckManualHandler {
+            void handle(String payload, JetStreamAcknowledgment ack) {
+                capturedAck.set(ack);
+                started.countDown();
+                long end = System.currentTimeMillis() + 5000;
+                while (release.getCount() > 0 && System.currentTimeMillis() < end) {
+                    try {
+                        release.await(100, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException ignored) {
+                        // 模拟阻塞且暂未退出的业务调用
+                    }
+                }
+            }
+        }
+
+        Connection conn = mock(Connection.class);
+        AtomicReference<Connection.Status> status = new AtomicReference<>(Connection.Status.CONNECTED);
+        when(conn.getStatus()).thenAnswer(inv -> status.get());
+
+        FakePullFetchSource source = new FakePullFetchSource();
+        Message msg = mockJsMessage("order.created", "stuck-manual", 1, 1);
+        source.enqueue(msg);
+
+        JetStreamListenerContainer container = buildContainer(
+                "full-prefetch-closed",
+                new StuckManualHandler(),
+                "handle",
+                AckMode.MANUAL,
+                1,
+                1,
+                false,
+                Duration.ofSeconds(5),
+                Duration.ofSeconds(2),
+                consumerConfig(Duration.ofSeconds(30), 5),
+                source,
+                mock(JetStreamResourceManager.class),
+                defaultHandler(),
+                conn);
+
+        container.start();
+        assertThat(started.await(3, TimeUnit.SECONDS)).isTrue();
+
+        status.set(Connection.Status.CLOSED);
+        long deadline = System.currentTimeMillis() + 1500;
+        while ((container.isRunning() || container.isStopping()) && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
+        }
+        assertThat(container.isRunning()).isFalse();
+        assertThat(container.isStopping()).isFalse();
+        assertThatThrownBy(() -> capturedAck.get().ack()).isInstanceOf(IllegalStateException.class);
+        verify(msg, never()).ack();
+
+        release.countDown();
+    }
+
+    @Test
+    void settleFailureRechecksDeadlineInsideAckLockAfterSlowFailureHandler() throws Exception {
+        // 切片 B1 (P1): 慢 FailureHandler 跨过 maxDuration 后，进 ackLock 必须二次复核截止时间且不发送 NAK/TERM
+        ScheduledFuture<?> noopFuture = mock(ScheduledFuture.class);
+        ScheduledExecutorService laggingTimer = stubTimer((task, delay, unit) -> noopFuture);
+
+        AtomicBoolean handlerCalled = new AtomicBoolean(false);
+        JetStreamFailureHandler slowFailureHandler = ctx -> {
+            handlerCalled.set(true);
+            try {
+                Thread.sleep(220);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+            return FailureAction.nakWithDelay(Duration.ofSeconds(1));
+        };
+
+        class FailingHandler {
+            void handle(String payload) {
+                throw new RuntimeException("boom");
+            }
+        }
+
+        FakePullFetchSource source = new FakePullFetchSource();
+        Message msg = mockJsMessage("order.created", "slow-fh", 1, 1);
+        source.enqueue(msg);
+
+        FailingHandler target = new FailingHandler();
+        NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                target, findMethod(FailingHandler.class, "handle"), FailingHandler.class,
+                ListenerInvocationMode.JETSTREAM_AUTO, codec, s -> s);
+        JetStreamResourceSpec spec = new JetStreamResourceSpec(
+                "slow-fh", "order.created", "ORDERS", "d1", null, null, StartPolicy.ALL);
+        JetStreamBinding initial = binding("ORDERS", "d1", consumerConfig(Duration.ofSeconds(30), 5));
+        JetStreamListenerContainer container = new JetStreamListenerContainer(
+                "slow-fh",
+                spec,
+                initial,
+                AckMode.AUTO,
+                true,
+                1,
+                1,
+                true,
+                Duration.ofMillis(120),
+                Duration.ofSeconds(2),
+                mockConnectedConnection(),
+                mock(JetStreamResourceManager.class),
+                source,
+                invoker,
+                slowFailureHandler,
+                defaultHandler(),
+                laggingTimer);
+
+        container.start();
+        assertThat(source.waitForDelivered(1, 3000)).isTrue();
+        Thread.sleep(500);
+
+        assertThat(handlerCalled).isTrue();
+        verify(msg, never()).nak();
+        verify(msg, never()).nakWithDelay(any());
+        verify(msg, never()).term();
+
+        container.stop(Duration.ofSeconds(2));
+    }
+
+    @Test
+    void settleSuccessRechecksDeadlineInsideAckLockAfterSlowInProgress() throws Exception {
+        // 切片 B2 (P1): performInProgress 持 ackLock 跨过 maxDuration 时，settleSuccess 获取 ackLock 后必须复核并放弃 ACK
+        CountDownLatch inProgressEntered = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicBoolean handlerCompleted = new AtomicBoolean(false);
+
+        class FastAfterRenewHandler {
+            void handle(String payload) throws InterruptedException {
+                inProgressEntered.await(2, TimeUnit.SECONDS);
+                Thread.sleep(20);
+                handlerCompleted.set(true);
+                done.countDown();
+            }
+        }
+
+        FakePullFetchSource source = new FakePullFetchSource();
+        Message msg = mockJsMessage("order.created", "slow-renew", 1, 1);
+        org.mockito.Mockito.doAnswer(inv -> {
+            inProgressEntered.countDown();
+            Thread.sleep(260);
+            return null;
+        }).when(msg).inProgress();
+        source.enqueue(msg);
+
+        JetStreamListenerContainer container = buildContainer(
+                "slow-renew-ack",
+                new FastAfterRenewHandler(),
+                "handle",
+                AckMode.AUTO,
+                1,
+                1,
+                true,
+                Duration.ofMillis(200),
+                Duration.ofSeconds(2),
+                consumerConfig(Duration.ofMillis(300), 5),
+                source,
+                mock(JetStreamResourceManager.class),
+                defaultHandler(),
+                mockConnectedConnection());
+
+        container.start();
+        assertThat(done.await(3, TimeUnit.SECONDS)).isTrue();
+        Thread.sleep(350);
+
+        assertThat(handlerCompleted).isTrue();
+        verify(msg, never()).ack();
+        verify(msg, never()).nak();
+
+        container.stop(Duration.ofSeconds(2));
+    }
+
+    @Test
+    void shutdownBufferedNakSerializesWithInProgressViaAckLock() throws Exception {
+        // 切片 C (P1): shutdownSession 对非最后缓冲消息发 NAK 必须持 ackLock，绝不与进行中的 inProgress 并发重叠
+        CountDownLatch m1Started = new CountDownLatch(1);
+        CountDownLatch m2InProgressEntered = new CountDownLatch(1);
+        CompletableFuture<Void> m1Gate = new CompletableFuture<>();
+        AtomicBoolean inProgressActive = new AtomicBoolean(false);
+        AtomicBoolean nakOverlapped = new AtomicBoolean(false);
+        AtomicBoolean m2NakCalled = new AtomicBoolean(false);
+
+        class BlockingHandler {
+            CompletableFuture<Void> handle(String payload) {
+                if ("m1".equals(payload)) {
+                    m1Started.countDown();
+                    return m1Gate;
+                }
+                return CompletableFuture.completedFuture(null);
+            }
+        }
+
+        FakePullFetchSource source = new FakePullFetchSource();
+        Message m1 = mockJsMessage("order.created", "m1", 1, 1);
+        Message m2 = mockJsMessage("order.created", "m2", 2, 1);
+        org.mockito.Mockito.doAnswer(inv -> {
+            inProgressActive.set(true);
+            m2InProgressEntered.countDown();
+            try {
+                Thread.sleep(220);
+            } finally {
+                inProgressActive.set(false);
+            }
+            return null;
+        }).when(m2).inProgress();
+        org.mockito.Mockito.doAnswer(inv -> {
+            if (inProgressActive.get()) {
+                nakOverlapped.set(true);
+            }
+            m2NakCalled.set(true);
+            return null;
+        }).when(m2).nak();
+        source.enqueue(m1, m2);
+
+        JetStreamListenerContainer container = buildContainer(
+                "nak-acklock",
+                new BlockingHandler(),
+                "handle",
+                AckMode.AUTO,
+                1,
+                2,
+                true,
+                Duration.ofSeconds(5),
+                Duration.ofSeconds(2),
+                consumerConfig(Duration.ofMillis(300), 5),
+                source,
+                mock(JetStreamResourceManager.class),
+                defaultHandler(),
+                mockConnectedConnection());
+
+        container.start();
+        assertThat(m1Started.await(3, TimeUnit.SECONDS)).isTrue();
+        assertThat(source.waitForDelivered(2, 3000)).isTrue();
+        assertThat(m2InProgressEntered.await(3, TimeUnit.SECONDS)).isTrue();
+
+        // 在 m2.inProgress() 正持锁执行期间触发停机 NAK
+        CompletableFuture<Void> stopFuture = CompletableFuture.runAsync(() -> container.stop(Duration.ofSeconds(2)));
+        Thread.sleep(60);
+        m1Gate.complete(null);
+        stopFuture.get(4, TimeUnit.SECONDS);
+
+        assertThat(m2NakCalled).isTrue();
+        assertThat(nakOverlapped).isFalse();
+    }
+
+    @Test
+    void routeReceivedMessageDistinguishesGraceExpiredFromSelfRevoked() throws Exception {
+        // 切片 D (P1): 快检后 graceExpired 置为 true 时，非最后投递必须 NAK_NOW、最后投递必须走 DROP_FINAL_EXPIRED 不 NAK
+        class DummyHandler {
+            void handle(String payload) {
+            }
+        }
+
+        ScheduledFuture<?> noopFuture = mock(ScheduledFuture.class);
+        AtomicReference<Object> sessionRef = new AtomicReference<>();
+        AtomicBoolean flipGraceOnSchedule = new AtomicBoolean(false);
+        ScheduledExecutorService flippingTimer = stubTimer((task, delay, unit) -> {
+            if (flipGraceOnSchedule.compareAndSet(true, false)) {
+                Object s = sessionRef.get();
+                org.springframework.test.util.ReflectionTestUtils.setField(s, "accepting", false);
+                org.springframework.test.util.ReflectionTestUtils.setField(s, "graceExpired", true);
+            }
+            return noopFuture;
+        });
+
+        DummyHandler target = new DummyHandler();
+        NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                target, findMethod(DummyHandler.class, "handle"), DummyHandler.class,
+                ListenerInvocationMode.JETSTREAM_AUTO, codec, s -> s);
+        JetStreamResourceSpec spec = new JetStreamResourceSpec(
+                "route-grace", "order.created", "ORDERS", "d1", null, null, StartPolicy.ALL);
+        JetStreamBinding initial = binding("ORDERS", "d1", consumerConfig(Duration.ofSeconds(30), 5));
+        JetStreamListenerContainer container = new JetStreamListenerContainer(
+                "route-grace",
+                spec,
+                initial,
+                AckMode.AUTO,
+                true,
+                1,
+                1,
+                true,
+                Duration.ofSeconds(5),
+                Duration.ofSeconds(2),
+                mockConnectedConnection(),
+                mock(JetStreamResourceManager.class),
+                new FakePullFetchSource(),
+                invoker,
+                defaultHandler(),
+                defaultHandler(),
+                flippingTimer);
+
+        Class<?> sessionClass = Class.forName(JetStreamListenerContainer.class.getName() + "$Session");
+        var sessionCtor = sessionClass.getDeclaredConstructor(
+                JetStreamBinding.class, int.class, int.class, String.class);
+        sessionCtor.setAccessible(true);
+        Method routeMethod = JetStreamListenerContainer.class.getDeclaredMethod(
+                "routeReceivedMessage", sessionClass, Message.class);
+        routeMethod.setAccessible(true);
+
+        // 1) 非最后投递 (deliveredCount=1 < maxDeliver=5) -> 必须调用 nak() 并归还额度
+        Object s1 = sessionCtor.newInstance(initial, 1, 1, "route-grace-1");
+        PullCreditLedger l1 = (PullCreditLedger) org.springframework.test.util.ReflectionTestUtils.getField(s1, "ledger");
+        l1.tryReservePullBatch(1);
+        l1.onMessageReceived();
+        sessionRef.set(s1);
+        flipGraceOnSchedule.set(true);
+        Message nonLast = mockJsMessage("order.created", "non-last", 1, 1);
+        routeMethod.invoke(container, s1, nonLast);
+        verify(nonLast, times(1)).nak();
+        assertThat(l1.getBufferedMessages()).isZero();
+
+        // 2) 最后投递 (deliveredCount=5 >= maxDeliver=5) -> 不得 ACK/NAK 且归还额度
+        Object s2 = sessionCtor.newInstance(initial, 1, 1, "route-grace-2");
+        PullCreditLedger l2 = (PullCreditLedger) org.springframework.test.util.ReflectionTestUtils.getField(s2, "ledger");
+        l2.tryReservePullBatch(1);
+        l2.onMessageReceived();
+        sessionRef.set(s2);
+        flipGraceOnSchedule.set(true);
+        Message last = mockJsMessage("order.created", "last", 2, 5);
+        routeMethod.invoke(container, s2, last);
+        verify(last, never()).ack();
+        verify(last, never()).nak();
+        assertThat(l2.getBufferedMessages()).isZero();
+    }
+
+    @Test
+    void stopReturnsBoundedlyAndBlocksRestartWhilePreviousExecutorHasUnfinishedTasks() throws Exception {
+        // 切片 E (P1): stop() 后旧 executor 尚未终止时必须有界返回并拒绝重叠 start()，退出后方可成功重启
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch restartedHandled = new CountDownLatch(1);
+
+        class UninterruptibleHandler {
+            void handle(String payload) {
+                if ("hang".equals(payload)) {
+                    started.countDown();
+                    long end = System.currentTimeMillis() + 5000;
+                    while (release.getCount() > 0 && System.currentTimeMillis() < end) {
+                        try {
+                            release.await(100, TimeUnit.MILLISECONDS);
+                        } catch (InterruptedException ignored) {
+                            // 故意吞掉中断保持旧 executor 线程存活
+                        }
+                    }
+                    return;
+                }
+                restartedHandled.countDown();
+            }
+        }
+
+        FakePullFetchSource source = new FakePullFetchSource();
+        Message hang = mockJsMessage("order.created", "hang", 1, 1);
+        source.enqueue(hang);
+
+        JetStreamResourceManager resourceManager = mock(JetStreamResourceManager.class);
+        JetStreamBinding rebound = binding("ORDERS", "d1", consumerConfig(Duration.ofSeconds(30), 5));
+        when(resourceManager.bind(any())).thenReturn(rebound);
+
+        JetStreamListenerContainer container = buildContainer(
+                "lingering-exec",
+                new UninterruptibleHandler(),
+                "handle",
+                AckMode.AUTO,
+                1,
+                1,
+                false,
+                Duration.ofSeconds(5),
+                Duration.ofMillis(200),
+                consumerConfig(Duration.ofSeconds(30), 5),
+                source,
+                resourceManager,
+                defaultHandler(),
+                mockConnectedConnection());
+
+        container.start();
+        assertThat(started.await(3, TimeUnit.SECONDS)).isTrue();
+
+        long stopBegin = System.currentTimeMillis();
+        container.stop(Duration.ofMillis(200));
+        assertThat(System.currentTimeMillis() - stopBegin).isLessThan(1500);
+        assertThat(container.isRunning()).isFalse();
+
+        // 旧任务未退出前必须拒绝重叠 start()
+        assertThatThrownBy(container::start)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("unfinished");
+
+        // 放行旧任务并等待旧 executor 终止后，必须可以安全重启
+        release.countDown();
+        Thread.sleep(200);
+        Message after = mockJsMessage("order.created", "after", 2, 1);
+        source.enqueue(after);
+        container.start();
+        assertThat(restartedHandled.await(3, TimeUnit.SECONDS)).isTrue();
+        verify(after, timeout(3000)).ack();
+
+        container.stop(Duration.ofSeconds(2));
     }
 
     private JetStreamListenerContainer buildContainer(
