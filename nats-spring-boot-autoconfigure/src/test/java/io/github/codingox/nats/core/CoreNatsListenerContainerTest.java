@@ -337,6 +337,78 @@ class CoreNatsListenerContainerTest {
         assertThat(processed).containsExactly("r1");
     }
 
+    @Test
+    void shouldNeverReplyInternalErrorOrStartNewTaskAfterStopUnderConcurrentDispatch() throws Exception {
+        for (int round = 0; round < 30; round++) {
+            Connection roundConn = mock(Connection.class);
+            Dispatcher roundDispatcher = mock(Dispatcher.class);
+            AtomicReference<MessageHandler> roundHandler = new AtomicReference<>();
+            when(roundConn.createDispatcher(any(MessageHandler.class))).thenAnswer(inv -> {
+                roundHandler.set(inv.getArgument(0));
+                return roundDispatcher;
+            });
+
+            java.util.concurrent.atomic.AtomicBoolean stopped = new java.util.concurrent.atomic.AtomicBoolean(false);
+            java.util.concurrent.atomic.AtomicBoolean invokedAfterStop = new java.util.concurrent.atomic.AtomicBoolean(false);
+            java.util.concurrent.atomic.AtomicBoolean sawInternalError = new java.util.concurrent.atomic.AtomicBoolean(false);
+            org.mockito.Mockito.doAnswer(inv -> {
+                Headers h = inv.getArgument(1);
+                if (ResponderError.CODE_INTERNAL_ERROR.equals(h.getFirst(ResponderError.HEADER_ERROR_CODE))) {
+                    sawInternalError.set(true);
+                }
+                return null;
+            }).when(roundConn).publish(anyString(), any(Headers.class), any(byte[].class));
+
+            class FastHandler {
+                String handle(String req) {
+                    if (stopped.get()) {
+                        invokedAfterStop.set(true);
+                    }
+                    return "ok:" + req;
+                }
+            }
+            FastHandler h = new FastHandler();
+            NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                    h, findMethod(FastHandler.class, "handle"), FastHandler.class,
+                    ListenerInvocationMode.CORE_RESPONDER, codec, s -> s);
+            ResponderReplyWriter writer = new ResponderReplyWriter(
+                    roundConn, codec, new DefaultResponderErrorHandler(false));
+
+            CoreNatsListenerContainer container = new CoreNatsListenerContainer(
+                    "race-" + round, "rpc.race", null, ListenerInvocationMode.CORE_RESPONDER,
+                    true, 2, 16, null, Duration.ofSeconds(2),
+                    roundConn, invoker, writer, timer);
+            container.start();
+
+            CountDownLatch startGun = new CountDownLatch(1);
+            Thread producer = Thread.ofVirtual().start(() -> {
+                try {
+                    startGun.await();
+                    for (int i = 0; i < 16; i++) {
+                        roundHandler.get().onMessage(mockMessage("rpc.race", "_INBOX." + i, "m" + i));
+                    }
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            Thread stopper = Thread.ofVirtual().start(() -> {
+                try {
+                    startGun.await();
+                    container.stop(Duration.ofSeconds(2));
+                    stopped.set(true);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            startGun.countDown();
+            producer.join(2000);
+            stopper.join(2000);
+
+            assertThat(sawInternalError).as("Round %d should never reply INTERNAL_ERROR during shutdown", round).isFalse();
+            assertThat(invokedAfterStop).as("Round %d should never invoke handler after stop() returned", round).isFalse();
+        }
+    }
+
     private static Message mockMessage(String subject, String replyTo, String payload) {
         Message msg = mock(Message.class);
         when(msg.getSubject()).thenReturn(subject);

@@ -14,6 +14,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
@@ -364,17 +365,27 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
                 continue;
             }
 
-            if (!session.accepting.get()) {
-                session.permits.release();
-                rejectQueuedMessageOnShutdown(next);
-                return;
-            }
-
+            // Dekker 式顺序 + 双检：先登记在途计数再复核 accepting，消除与 stop() 之间的无同步竞态
+            // （保证 tryDispatchFromQueue 读到 accepting==true 时，stop() 必能观测到 inFlightCount>=1）
             ActiveExecution execution = new ActiveExecution(session, next);
             session.activeExecutions.add(execution);
             session.inFlightCount.incrementAndGet();
+            if (!session.accepting.get()) {
+                if (execution.rollbackBeforeSubmit()) {
+                    rejectQueuedMessageOnShutdown(next);
+                }
+                return;
+            }
             try {
                 session.executor.execute(execution::run);
+            } catch (RejectedExecutionException ex) {
+                if (!session.accepting.get()) {
+                    if (execution.rollbackBeforeSubmit()) {
+                        rejectQueuedMessageOnShutdown(next);
+                    }
+                    return;
+                }
+                execution.settleFailure(ex);
             } catch (RuntimeException ex) {
                 execution.settleFailure(ex);
             }
@@ -519,6 +530,14 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
             } finally {
                 releaseSlot();
             }
+        }
+
+        private boolean rollbackBeforeSubmit() {
+            if (!settled.compareAndSet(false, true)) {
+                return false;
+            }
+            releaseSlot();
+            return true;
         }
 
         private boolean abortOnShutdown() {
