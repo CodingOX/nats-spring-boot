@@ -11,10 +11,13 @@ import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import io.github.codingox.nats.annotation.AckMode;
 import io.github.codingox.nats.annotation.StartPolicy;
@@ -316,6 +319,244 @@ class JetStreamObservabilityMetricsTest {
         }
     }
 
+    @Test
+    void shouldRecordRevokedOnceForManualShutdownWithAckHandle() throws Exception {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        NatsMetricsRecorder recorder = new MicrometerNatsMetricsRecorder(registry);
+        ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
+        try {
+            Queue<Message> queue = new ConcurrentLinkedQueue<>();
+            queue.add(mockJsMessage("orders.m", "block", 1, 1));
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            BlockingManualTarget target = new BlockingManualTarget(entered, release);
+            JetStreamListenerContainer container = buildContainer(
+                    "manualRevokeAck",
+                    AckMode.MANUAL,
+                    target,
+                    "onMessage",
+                    queue,
+                    ctx -> FailureAction.nak(),
+                    Duration.ofMinutes(1),
+                    timer,
+                    recorder,
+                    Duration.ofMillis(80));
+            container.start();
+            assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+            container.stop(Duration.ofMillis(80));
+            release.countDown();
+
+            assertThat(timerCount(registry, "nats.jetstream.consume",
+                    "listener", "manualRevokeAck", "stream", "ORDERS", "durable", "d1",
+                    "ack_mode", "manual", "outcome", "revoked")).isEqualTo(1);
+            assertThat(counterVal(registry, "nats.jetstream.ack",
+                    "listener", "manualRevokeAck", "stream", "ORDERS", "durable", "d1",
+                    "action", "revoked")).isEqualTo(1.0);
+            assertThat(counterVal(registry, "nats.jetstream.ack",
+                    "listener", "manualRevokeAck", "stream", "ORDERS", "durable", "d1",
+                    "action", "ack")).isEqualTo(0.0);
+        } finally {
+            timer.shutdownNow();
+        }
+    }
+
+    @Test
+    void shouldRecordRevokedOnceForManualShutdownWithoutAckHandle() throws Exception {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        NatsMetricsRecorder recorder = new MicrometerNatsMetricsRecorder(registry);
+        ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
+        try {
+            Queue<Message> queue = new ConcurrentLinkedQueue<>();
+            queue.add(mockJsMessage("orders.m", "block", 1, 1));
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            BlockingManualNoHandleTarget target = new BlockingManualNoHandleTarget(entered, release);
+            JetStreamListenerContainer container = buildContainer(
+                    "manualRevokeNoHandle",
+                    AckMode.MANUAL,
+                    target,
+                    "onMessage",
+                    queue,
+                    ctx -> FailureAction.nak(),
+                    Duration.ofMinutes(1),
+                    timer,
+                    recorder,
+                    Duration.ofMillis(80));
+            container.start();
+            assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+            container.stop(Duration.ofMillis(80));
+            release.countDown();
+
+            assertThat(timerCount(registry, "nats.jetstream.consume",
+                    "listener", "manualRevokeNoHandle", "stream", "ORDERS", "durable", "d1",
+                    "ack_mode", "manual", "outcome", "revoked")).isEqualTo(1);
+            assertThat(counterVal(registry, "nats.jetstream.ack",
+                    "listener", "manualRevokeNoHandle", "stream", "ORDERS", "durable", "d1",
+                    "action", "revoked")).isEqualTo(1.0);
+        } finally {
+            timer.shutdownNow();
+        }
+    }
+
+    @Test
+    void shouldRecordRevokedOnArgErrorWhenHandleAlreadyRevokedOrExpiredWithoutHandle() throws Exception {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        NatsMetricsRecorder recorder = new MicrometerNatsMetricsRecorder(registry);
+        ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
+        try {
+            // 1. with handle, external revoke triggers before argError calls acknowledgment.term()
+            AtomicBoolean graceExpiredWithHandle = new AtomicBoolean(false);
+            Message msgWithHandle = mockJsMessage("orders.m", "bad-json", 1, 1);
+            NatsMessageCodec flipRevokeCodec = new NatsMessageCodec() {
+                @Override
+                public byte[] encode(Object payload) {
+                    return new byte[0];
+                }
+
+                @Override
+                public Object decode(byte[] data, ResolvableType targetType) {
+                    graceExpiredWithHandle.set(true);
+                    throw new NatsSerializationException("bad payload");
+                }
+            };
+            Method mWithHandle = findMethod(ManualTarget.class, "onMessage");
+            DefaultJetStreamAcknowledgment revokedHandle = new DefaultJetStreamAcknowledgment(
+                    msgWithHandle,
+                    graceExpiredWithHandle::get,
+                    action -> recorder.recordJetStreamAck("argErrWithHandle", "ORDERS", "d1", action));
+            NatsListenerMethodInvoker invoker1 = new NatsListenerMethodInvoker(
+                    new ManualTarget(new CountDownLatch(1)), mWithHandle, ManualTarget.class,
+                    ListenerInvocationMode.JETSTREAM_MANUAL, flipRevokeCodec, s -> s);
+            invoker1.invoke(msgWithHandle, revokedHandle, (r, e) -> {
+            }, argErr -> {
+                assertThatThrownBy(revokedHandle::term).isInstanceOf(IllegalStateException.class);
+            });
+            assertThat(counterVal(registry, "nats.jetstream.ack",
+                    "listener", "argErrWithHandle", "stream", "ORDERS", "durable", "d1",
+                    "action", "revoked")).isEqualTo(1.0);
+            assertThat(counterVal(registry, "nats.jetstream.ack",
+                    "listener", "argErrWithHandle", "stream", "ORDERS", "durable", "d1",
+                    "action", "term")).isEqualTo(0.0);
+
+            // 2. without handle in container: argError fires after session grace expired
+            Queue<Message> queue = new ConcurrentLinkedQueue<>();
+            Message badMsg = mockJsMessage("orders.m", "bad-json", 2, 1);
+            queue.add(badMsg);
+            CountDownLatch enteredDecode = new CountDownLatch(1);
+            CountDownLatch releaseDecode = new CountDownLatch(1);
+            NatsMessageCodec slowBadCodec = new NatsMessageCodec() {
+                @Override
+                public byte[] encode(Object payload) {
+                    return new byte[0];
+                }
+
+                @Override
+                public Object decode(byte[] data, ResolvableType targetType) {
+                    enteredDecode.countDown();
+                    try {
+                        releaseDecode.await(2, TimeUnit.SECONDS);
+                    } catch (InterruptedException ex) {
+                        // expected on shutdown expire
+                    }
+                    throw new NatsSerializationException("bad payload after expire");
+                }
+            };
+            JetStreamListenerContainer container = buildContainer(
+                    "argErrNoHandle",
+                    AckMode.MANUAL,
+                    new BlockingManualNoHandleTarget(new CountDownLatch(1), new CountDownLatch(0)),
+                    "onMessage",
+                    queue,
+                    ctx -> FailureAction.nak(),
+                    Duration.ofMinutes(1),
+                    timer,
+                    recorder,
+                    Duration.ofMillis(80),
+                    slowBadCodec);
+            container.start();
+            assertThat(enteredDecode.await(2, TimeUnit.SECONDS)).isTrue();
+            container.stop(Duration.ofMillis(80));
+            releaseDecode.countDown();
+            waitUntil(() -> counterVal(registry, "nats.jetstream.ack",
+                    "listener", "argErrNoHandle", "stream", "ORDERS", "durable", "d1",
+                    "action", "revoked") >= 1.0, 2000);
+            assertThat(counterVal(registry, "nats.jetstream.ack",
+                    "listener", "argErrNoHandle", "stream", "ORDERS", "durable", "d1",
+                    "action", "revoked")).isEqualTo(1.0);
+            assertThat(counterVal(registry, "nats.jetstream.ack",
+                    "listener", "argErrNoHandle", "stream", "ORDERS", "durable", "d1",
+                    "action", "term")).isEqualTo(0.0);
+        } finally {
+            timer.shutdownNow();
+        }
+    }
+
+    @Test
+    void shouldReportOnlyAckWhenRevokeRacesWithSuccessfulInFlightAck() throws Exception {
+        Message msg = mock(Message.class);
+        CountDownLatch enteredAck = new CountDownLatch(1);
+        CountDownLatch releaseAck = new CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(inv -> {
+            enteredAck.countDown();
+            releaseAck.await(3, TimeUnit.SECONDS);
+            return null;
+        }).when(msg).ack();
+
+        List<String> callbacks = new CopyOnWriteArrayList<>();
+        DefaultJetStreamAcknowledgment handle = new DefaultJetStreamAcknowledgment(msg, () -> false, callbacks::add);
+
+        AtomicReference<Throwable> ackErr = new AtomicReference<>();
+        Thread threadA = Thread.ofVirtual().start(() -> {
+            try {
+                handle.ack();
+            } catch (Throwable ex) {
+                ackErr.set(ex);
+            }
+        });
+        assertThat(enteredAck.await(2, TimeUnit.SECONDS)).isTrue();
+
+        boolean revokeReturned = handle.revoke();
+        assertThat(revokeReturned).isTrue();
+        releaseAck.countDown();
+        threadA.join(3000);
+
+        assertThat(ackErr.get()).isNull();
+        assertThat(callbacks).containsExactly("ack");
+    }
+
+    @Test
+    void shouldReportOnlyRevokedWhenRevokeRacesWithFailingInFlightAck() throws Exception {
+        Message msg = mock(Message.class);
+        CountDownLatch enteredAck = new CountDownLatch(1);
+        CountDownLatch releaseAck = new CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(inv -> {
+            enteredAck.countDown();
+            releaseAck.await(3, TimeUnit.SECONDS);
+            throw new IllegalStateException("ack network failure");
+        }).when(msg).ack();
+
+        List<String> callbacks = new CopyOnWriteArrayList<>();
+        DefaultJetStreamAcknowledgment handle = new DefaultJetStreamAcknowledgment(msg, () -> false, callbacks::add);
+
+        AtomicReference<Throwable> ackErr = new AtomicReference<>();
+        Thread threadA = Thread.ofVirtual().start(() -> {
+            try {
+                handle.ack();
+            } catch (Throwable ex) {
+                ackErr.set(ex);
+            }
+        });
+        assertThat(enteredAck.await(2, TimeUnit.SECONDS)).isTrue();
+
+        boolean revokeReturned = handle.revoke();
+        assertThat(revokeReturned).isTrue();
+        releaseAck.countDown();
+        threadA.join(3000);
+
+        assertThat(ackErr.get()).isInstanceOf(IllegalStateException.class);
+        assertThat(callbacks).containsExactly("revoked");
+    }
+
     private static JetStreamListenerContainer buildContainer(
             String id,
             AckMode ackMode,
@@ -326,6 +567,37 @@ class JetStreamObservabilityMetricsTest {
             Duration maxDuration,
             ScheduledExecutorService timer,
             NatsMetricsRecorder recorder) throws Exception {
+        return buildContainer(id, ackMode, target, methodName, queue, failureHandler, maxDuration,
+                timer, recorder, Duration.ofSeconds(2), CODEC);
+    }
+
+    private static JetStreamListenerContainer buildContainer(
+            String id,
+            AckMode ackMode,
+            Object target,
+            String methodName,
+            Queue<Message> queue,
+            JetStreamFailureHandler failureHandler,
+            Duration maxDuration,
+            ScheduledExecutorService timer,
+            NatsMetricsRecorder recorder,
+            Duration stopTimeout) throws Exception {
+        return buildContainer(id, ackMode, target, methodName, queue, failureHandler, maxDuration,
+                timer, recorder, stopTimeout, CODEC);
+    }
+
+    private static JetStreamListenerContainer buildContainer(
+            String id,
+            AckMode ackMode,
+            Object target,
+            String methodName,
+            Queue<Message> queue,
+            JetStreamFailureHandler failureHandler,
+            Duration maxDuration,
+            ScheduledExecutorService timer,
+            NatsMetricsRecorder recorder,
+            Duration stopTimeout,
+            NatsMessageCodec codec) throws Exception {
         Connection conn = mock(Connection.class);
         when(conn.getStatus()).thenReturn(Connection.Status.CONNECTED);
         JetStreamResourceManager resourceManager = mock(JetStreamResourceManager.class);
@@ -349,7 +621,7 @@ class JetStreamObservabilityMetricsTest {
                 : ListenerInvocationMode.JETSTREAM_AUTO;
         Method method = findMethod(target.getClass(), methodName);
         NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
-                target, method, target.getClass(), mode, CODEC, s -> s);
+                target, method, target.getClass(), mode, codec, s -> s);
         PullFetchSource source = new PullFetchSource() {
             @Override
             public PullBatch openFetch(String stream, String durable, int maxMessages, Duration expiresIn) {
@@ -381,7 +653,7 @@ class JetStreamObservabilityMetricsTest {
                 Duration.ofMillis(50), 2.0, Duration.ofSeconds(1));
         return new JetStreamListenerContainer(
                 id, spec, binding, ackMode, true, 1, 2, true, maxDuration,
-                Duration.ofSeconds(2), conn, resourceManager, source, invoker,
+                stopTimeout, conn, resourceManager, source, invoker,
                 failureHandler, fallback, timer, recorder);
     }
 
@@ -482,6 +754,44 @@ class JetStreamObservabilityMetricsTest {
                 default -> throw new IllegalArgumentException("unexpected: " + payload);
             }
             handled.countDown();
+        }
+    }
+
+    static class BlockingManualTarget {
+        private final CountDownLatch entered;
+        private final CountDownLatch release;
+
+        BlockingManualTarget(CountDownLatch entered, CountDownLatch release) {
+            this.entered = entered;
+            this.release = release;
+        }
+
+        void onMessage(String payload, JetStreamAcknowledgment ack) {
+            entered.countDown();
+            try {
+                release.await(3, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                // expected on shutdown expire
+            }
+        }
+    }
+
+    static class BlockingManualNoHandleTarget {
+        private final CountDownLatch entered;
+        private final CountDownLatch release;
+
+        BlockingManualNoHandleTarget(CountDownLatch entered, CountDownLatch release) {
+            this.entered = entered;
+            this.release = release;
+        }
+
+        void onMessage(String payload, Message message) {
+            entered.countDown();
+            try {
+                release.await(3, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                // expected on shutdown expire
+            }
         }
     }
 }

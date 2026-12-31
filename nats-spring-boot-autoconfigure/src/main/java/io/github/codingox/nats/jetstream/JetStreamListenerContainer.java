@@ -1665,6 +1665,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         private final AtomicBoolean revoked = new AtomicBoolean(false);
         private final AtomicBoolean slotReleased = new AtomicBoolean(false);
         private final AtomicBoolean consumeRecorded = new AtomicBoolean(false);
+        private final AtomicBoolean ackRecorded = new AtomicBoolean(false);
         private volatile boolean started;
         private volatile long startNanos;
         private CreditPhase creditPhase = CreditPhase.IN_FLIGHT;
@@ -1682,9 +1683,15 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         }
 
         private void onManualAckAction(String action) {
-            metricsRecorder.recordJetStreamAck(id, session.stream, session.durable, action);
+            recordAckOnce(action);
             if ("nak".equals(action) || "nak_delay".equals(action)) {
                 metricsRecorder.recordJetStreamRetry(id, session.stream, session.durable);
+            }
+        }
+
+        private void recordAckOnce(String action) {
+            if (ackRecorded.compareAndSet(false, true)) {
+                metricsRecorder.recordJetStreamAck(id, session.stream, session.durable, action);
             }
         }
 
@@ -1719,9 +1726,11 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             workerThread = Thread.currentThread();
             try {
                 if (isExpiredOrRevoked()) {
-                    revoked.compareAndSet(false, true);
+                    boolean stateChanged = revoked.compareAndSet(false, true);
                     if (acknowledgment != null) {
                         acknowledgment.revoke();
+                    } else if (stateChanged) {
+                        recordAckOnce("revoked");
                     }
                     releaseSlotOnce();
                     return;
@@ -1742,13 +1751,17 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                                         + ", acknowledged=" + (acknowledgment != null && acknowledgment.isAcknowledged())
                                         + ")", error);
                             } else {
-                                recordConsumeOnce("success");
-                                if (acknowledgment != null && !acknowledgment.isAcknowledged()) {
-                                    metricsRecorder.recordJetStreamAck(id, session.stream, session.durable, "unacknowledged");
-                                    log.warn("JetStream MANUAL listener '" + id + "' returned without acknowledging message "
-                                            + "(stream='" + session.stream + "', durable='" + session.durable
-                                            + "', streamSequence=" + streamSequence
-                                            + ", deliveredCount=" + deliveredCount + "); NOT auto-acknowledging");
+                                if (revoked.get()) {
+                                    recordConsumeOnce("revoked");
+                                } else {
+                                    recordConsumeOnce("success");
+                                    if (acknowledgment != null && !acknowledgment.isAcknowledged()) {
+                                        recordAckOnce("unacknowledged");
+                                        log.warn("JetStream MANUAL listener '" + id + "' returned without acknowledging message "
+                                                + "(stream='" + session.stream + "', durable='" + session.durable
+                                                + "', streamSequence=" + streamSequence
+                                                + ", deliveredCount=" + deliveredCount + "); NOT auto-acknowledging");
+                                    }
                                 }
                             }
                             releaseSlotOnce();
@@ -1766,7 +1779,9 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                                     acknowledgment.term();
                                 } else if (!isExpiredOrRevoked()) {
                                     message.term();
-                                    metricsRecorder.recordJetStreamAck(id, session.stream, session.durable, "term");
+                                    recordAckOnce("term");
+                                } else {
+                                    recordAckOnce("revoked");
                                 }
                             } catch (RuntimeException ex) {
                                 log.error("JetStream MANUAL listener '" + id
@@ -1784,16 +1799,23 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         @Override
         public boolean onShutdownExpired() {
             boolean stateChanged = revoked.compareAndSet(false, true);
-            // 先中断可能阻塞在网络 I/O 上的业务线程，再执行非阻塞 revoke()，避免停机与 CLOSED 清理滞留 STOPPING
+            if (started) {
+                recordConsumeOnce("revoked");
+            }
+            boolean ackRevoked = false;
+            if (acknowledgment != null) {
+                // 非阻塞 revoke()（内部使用 tryLock）不会等待在途 I/O；
+                // 仅依赖句柄状态机在锁外触发的单次回调记录 revoked，避免与在途 ack() 并发双记
+                ackRevoked = acknowledgment.revoke();
+            } else if (stateChanged) {
+                recordAckOnce("revoked");
+            }
+            // 先完成状态置位、非阻塞撤销与观测落定，再中断可能阻塞在网络 I/O 上的业务线程
             Thread worker = this.workerThread;
             boolean interrupted = false;
             if (worker != null && worker != Thread.currentThread()) {
                 worker.interrupt();
                 interrupted = true;
-            }
-            boolean ackRevoked = acknowledgment != null && acknowledgment.revoke();
-            if (started) {
-                recordConsumeOnce("revoked");
             }
             releaseSlotOnce();
             return stateChanged || ackRevoked || interrupted;

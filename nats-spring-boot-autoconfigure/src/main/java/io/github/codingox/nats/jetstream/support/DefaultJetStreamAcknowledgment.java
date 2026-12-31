@@ -34,6 +34,7 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
     private final Consumer<String> ackOutcomeCallback;
     private final ReentrantLock lock = new ReentrantLock();
     private final AtomicBoolean revokedRequested = new AtomicBoolean(false);
+    private final AtomicBoolean outcomeReported = new AtomicBoolean(false);
     private volatile State state = State.ACTIVE;
 
     public DefaultJetStreamAcknowledgment(Message message) {
@@ -84,16 +85,24 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
 
     @Override
     public void inProgress() {
+        boolean transitionedToRevoked = false;
         lock.lock();
         try {
-            ensureActiveLocked();
+            transitionedToRevoked = syncRevokedStateLocked();
+            ensureNotTerminalOrRevokedLocked();
             message.inProgress();
         } finally {
             // 嵌套 try/finally 确保即使 externalRevoked 抛异常也绝不跳过 lock.unlock()
             try {
-                syncRevokedStateLocked();
+                if (syncRevokedStateLocked()) {
+                    transitionedToRevoked = true;
+                }
             } finally {
                 lock.unlock();
+            }
+            // 在锁释放后的 finally 中触发单次回调，防止 ensureNotTerminalOrRevokedLocked / inProgress 抛异常时漏记
+            if (transitionedToRevoked) {
+                notifyOutcomeOnce("revoked");
             }
         }
     }
@@ -109,17 +118,24 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
      */
     public boolean revoke() {
         if (lock.tryLock()) {
+            boolean result;
+            boolean transitionedToRevoked = false;
             try {
                 if (state != State.ACTIVE) {
                     return false;
                 }
                 state = State.REVOKED;
-                return revokedRequested.compareAndSet(false, true);
+                transitionedToRevoked = true;
+                result = revokedRequested.compareAndSet(false, true);
             } finally {
                 lock.unlock();
             }
+            if (transitionedToRevoked) {
+                notifyOutcomeOnce("revoked");
+            }
+            return result;
         }
-        // 锁被网络 I/O 占用时无阻塞置位，确保后续确认/续期立即感知撤销且不卡死停机
+        // 锁被网络 I/O 占用时无阻塞置位，确保后续确认/续期结束时感知撤销并由持锁线程在锁外单次回调
         if (state == State.TERMINAL) {
             return false;
         }
@@ -127,38 +143,51 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
     }
 
     private void executeTerminal(String actionName, Runnable action) {
-        boolean transitioned = false;
+        boolean transitionedToTerminal = false;
+        boolean transitionedToRevoked = false;
         lock.lock();
         try {
-            ensureActiveLocked();
+            transitionedToRevoked = syncRevokedStateLocked();
+            ensureNotTerminalOrRevokedLocked();
             action.run();
             state = State.TERMINAL;
-            transitioned = true;
+            transitionedToTerminal = true;
         } finally {
             try {
-                syncRevokedStateLocked();
+                if (syncRevokedStateLocked()) {
+                    transitionedToRevoked = true;
+                }
             } finally {
                 lock.unlock();
             }
-        }
-        // 在锁外执行观测回调并隔离异常，确保不影响终态语义也不持有确认锁
-        if (transitioned && ackOutcomeCallback != null) {
-            try {
-                ackOutcomeCallback.accept(actionName);
-            } catch (RuntimeException ignored) {
-                // 观测回调异常绝不破坏已完成的 ACK/NAK/TERM 终态
+            // 在锁释放后的 finally 中触发单次回调，确保 action.run() 或状态校验抛异常时也不漏记 revoked
+            if (transitionedToTerminal) {
+                notifyOutcomeOnce(actionName);
+            } else if (transitionedToRevoked) {
+                notifyOutcomeOnce("revoked");
             }
         }
     }
 
-    private void syncRevokedStateLocked() {
-        if (state == State.ACTIVE && (revokedRequested.get() || externalRevoked.getAsBoolean())) {
-            state = State.REVOKED;
+    private void notifyOutcomeOnce(String actionName) {
+        if (ackOutcomeCallback != null && outcomeReported.compareAndSet(false, true)) {
+            try {
+                ackOutcomeCallback.accept(actionName);
+            } catch (RuntimeException ignored) {
+                // 观测回调异常绝不破坏已完成的 ACK/NAK/TERM/REVOKED 终态
+            }
         }
     }
 
-    private void ensureActiveLocked() {
-        syncRevokedStateLocked();
+    private boolean syncRevokedStateLocked() {
+        if (state == State.ACTIVE && (revokedRequested.get() || externalRevoked.getAsBoolean())) {
+            state = State.REVOKED;
+            return true;
+        }
+        return false;
+    }
+
+    private void ensureNotTerminalOrRevokedLocked() {
         if (state == State.TERMINAL) {
             throw new IllegalStateException("Message has already been acknowledged or terminated");
         }
