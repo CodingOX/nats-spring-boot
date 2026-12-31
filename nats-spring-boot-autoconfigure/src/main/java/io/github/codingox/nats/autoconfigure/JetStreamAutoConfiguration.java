@@ -18,6 +18,7 @@ import io.github.codingox.nats.jetstream.JetStreamFailureHandler;
 import io.github.codingox.nats.jetstream.JetStreamResourceManager;
 import io.github.codingox.nats.jetstream.JetStreamStreamResolver;
 import io.github.codingox.nats.jetstream.JetStreamTemplate;
+import io.github.codingox.nats.observability.NatsMetricsRecorder;
 import io.nats.client.Connection;
 import io.nats.client.JetStream;
 import io.nats.client.JetStreamManagement;
@@ -108,8 +109,13 @@ public class JetStreamAutoConfiguration {
         @ConditionalOnMissingBean
         public JetStreamTemplate jetStreamTemplate(JetStream jetStream,
                                                    NatsMessageCodec codec,
-                                                   NatsProperties properties) {
-            return new DefaultJetStreamTemplate(jetStream, codec, properties.getJetstream().getPublishTimeout());
+                                                   NatsProperties properties,
+                                                   ObjectProvider<NatsMetricsRecorder> metricsRecorderProvider) {
+            return new DefaultJetStreamTemplate(
+                    jetStream,
+                    codec,
+                    properties.getJetstream().getPublishTimeout(),
+                    metricsRecorderProvider.getIfAvailable(NatsMetricsRecorder::noop));
         }
 
         @Bean

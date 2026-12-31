@@ -15,9 +15,11 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 import io.github.codingox.nats.codec.NatsMessageCodec;
+import io.github.codingox.nats.observability.NatsMetricsRecorder;
 import io.github.codingox.nats.exception.JetStreamException;
 import io.github.codingox.nats.exception.NatsException;
 import io.github.codingox.nats.jetstream.support.NatsSubjectMatcher;
@@ -41,10 +43,18 @@ public class DefaultJetStreamTemplate implements JetStreamTemplate {
     private final JetStream jetStream;
     private final NatsMessageCodec codec;
     private final Duration defaultPublishTimeout;
+    private final NatsMetricsRecorder metricsRecorder;
 
     public DefaultJetStreamTemplate(JetStream jetStream,
                                     NatsMessageCodec codec,
                                     Duration defaultPublishTimeout) {
+        this(jetStream, codec, defaultPublishTimeout, NatsMetricsRecorder.noop());
+    }
+
+    public DefaultJetStreamTemplate(JetStream jetStream,
+                                    NatsMessageCodec codec,
+                                    Duration defaultPublishTimeout,
+                                    @Nullable NatsMetricsRecorder metricsRecorder) {
         if (jetStream == null) {
             throw new IllegalArgumentException("jetStream must not be null");
         }
@@ -59,6 +69,7 @@ public class DefaultJetStreamTemplate implements JetStreamTemplate {
         this.jetStream = jetStream;
         this.codec = codec;
         this.defaultPublishTimeout = defaultPublishTimeout;
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : NatsMetricsRecorder.noop();
     }
 
     @Override
@@ -74,12 +85,22 @@ public class DefaultJetStreamTemplate implements JetStreamTemplate {
     @Override
     public PublishAck publish(String subject, @Nullable Object payload,
                               @Nullable Headers headers, @Nullable PublishOptions options) {
-        PreparedPublish prepared = prepare(subject, payload, headers, options);
+        long startNanos = System.nanoTime();
+        String outcome = "error";
         try {
-            return jetStream.publish(subject, prepared.headers(), prepared.data(), prepared.options());
+            PreparedPublish prepared = prepare(subject, payload, headers, options);
+            PublishAck ack = jetStream.publish(subject, prepared.headers(), prepared.data(), prepared.options());
+            outcome = "success";
+            return ack;
         } catch (IOException | JetStreamApiException ex) {
+            outcome = isTimeoutCause(ex) ? "timeout" : "error";
             throw new JetStreamException(
                     "Failed to publish message to JetStream subject '" + subject + "'", ex);
+        } catch (Throwable ex) {
+            outcome = isTimeoutCause(ex) ? "timeout" : "error";
+            throw ex;
+        } finally {
+            metricsRecorder.recordJetStreamPublish(outcome, System.nanoTime() - startNanos);
         }
     }
 
@@ -96,10 +117,20 @@ public class DefaultJetStreamTemplate implements JetStreamTemplate {
     @Override
     public CompletableFuture<PublishAck> publishAsync(String subject, @Nullable Object payload,
                                                       @Nullable Headers headers, @Nullable PublishOptions options) {
-        PreparedPublish prepared = prepare(subject, payload, headers, options);
-        CompletableFuture<PublishAck> rawFuture = jetStream.publishAsync(
-                subject, prepared.headers(), prepared.data(), prepared.options());
+        long startNanos = System.nanoTime();
+        AtomicBoolean recorded = new AtomicBoolean(false);
+        PreparedPublish prepared;
+        CompletableFuture<PublishAck> rawFuture;
+        try {
+            prepared = prepare(subject, payload, headers, options);
+            rawFuture = jetStream.publishAsync(
+                    subject, prepared.headers(), prepared.data(), prepared.options());
+        } catch (Throwable ex) {
+            recordPublishOnce(recorded, startNanos, isTimeoutCause(ex) ? "timeout" : "error");
+            throw ex;
+        }
         if (rawFuture == null) {
+            recordPublishOnce(recorded, startNanos, "success");
             return CompletableFuture.completedFuture(null);
         }
 
@@ -109,11 +140,13 @@ public class DefaultJetStreamTemplate implements JetStreamTemplate {
         CompletableFuture<PublishAck> result = new CompletableFuture<>();
         timedStage.whenComplete((ack, throwable) -> {
             if (throwable == null) {
+                recordPublishOnce(recorded, startNanos, "success");
                 result.complete(ack);
                 return;
             }
             Throwable cause = unwrap(throwable);
-            if (cause instanceof TimeoutException) {
+            if (cause instanceof TimeoutException || isTimeoutCause(cause)) {
+                recordPublishOnce(recorded, startNanos, "timeout");
                 // 仅能取消 jnats 返回的外层 thenCompose 阶段，不会反向传播到源头 NatsRequestCompletableFuture
                 // （底层挂起 inbox 由连接默认清理窗口或迟到回包回收）
                 rawFuture.cancel(false);
@@ -121,13 +154,33 @@ public class DefaultJetStreamTemplate implements JetStreamTemplate {
                         "JetStream async publish timed out after " + timeout
                                 + " for subject '" + subject + "'", cause));
             } else if (cause instanceof NatsException natsException) {
+                recordPublishOnce(recorded, startNanos, "error");
                 result.completeExceptionally(natsException);
             } else {
+                recordPublishOnce(recorded, startNanos, "error");
                 result.completeExceptionally(new JetStreamException(
                         "Failed to publish message asynchronously to JetStream subject '" + subject + "'", cause));
             }
         });
         return result;
+    }
+
+    private void recordPublishOnce(AtomicBoolean recorded, long startNanos, String outcome) {
+        if (recorded.compareAndSet(false, true)) {
+            metricsRecorder.recordJetStreamPublish(outcome, System.nanoTime() - startNanos);
+        }
+    }
+
+    private static boolean isTimeoutCause(@Nullable Throwable throwable) {
+        Throwable current = throwable;
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        while (current != null && visited.add(current)) {
+            if (current instanceof TimeoutException) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
     }
 
     private PublishOptions buildMessageIdOptions(String messageId) {

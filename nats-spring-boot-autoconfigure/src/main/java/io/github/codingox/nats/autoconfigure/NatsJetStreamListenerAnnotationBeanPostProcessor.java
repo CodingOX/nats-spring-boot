@@ -37,6 +37,7 @@ import io.github.codingox.nats.listener.NatsListenerEndpointRegistry;
 import io.github.codingox.nats.listener.support.DefaultNatsListenerEndpointRegistry;
 import io.github.codingox.nats.listener.support.ListenerInvocationMode;
 import io.github.codingox.nats.listener.support.NatsListenerMethodInvoker;
+import io.github.codingox.nats.observability.NatsMetricsRecorder;
 import io.nats.client.Connection;
 import io.nats.client.JetStream;
 import org.springframework.aop.framework.AopInfrastructureBean;
@@ -192,6 +193,8 @@ public class NatsJetStreamListenerAnnotationBeanPostProcessor
 
         DefaultJetStreamFailureHandler fallbackFailureHandler =
                 new DefaultJetStreamFailureHandler(consumerProps.getRetry());
+        NatsMetricsRecorder metricsRecorder = beanFactory.getBeanProvider(NatsMetricsRecorder.class)
+                .getIfAvailable(NatsMetricsRecorder::noop);
         Duration stopTimeout = properties.getShutdown().getListenerStopTimeout();
         boolean autoInProgressEnabled = consumerProps.getAutoInProgress().isEnabled();
         Duration autoInProgressMaxDuration = consumerProps.getAutoInProgress().getMaxDuration();
@@ -267,7 +270,8 @@ public class NatsJetStreamListenerAnnotationBeanPostProcessor
                     invoker,
                     failureHandler,
                     fallbackFailureHandler,
-                    registry.getSharedTimer());
+                    registry.getSharedTimer(),
+                    metricsRecorder);
             registry.registerContainer(container);
         }
     }

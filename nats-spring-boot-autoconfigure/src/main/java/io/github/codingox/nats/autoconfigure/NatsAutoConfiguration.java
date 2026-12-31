@@ -13,6 +13,7 @@ import io.github.codingox.nats.core.ResponderErrorHandler;
 import io.github.codingox.nats.exception.NatsConfigurationException;
 import io.github.codingox.nats.listener.NatsListenerEndpointRegistry;
 import io.github.codingox.nats.listener.support.DefaultNatsListenerEndpointRegistry;
+import io.github.codingox.nats.observability.NatsMetricsRecorder;
 import io.nats.client.Connection;
 import java.time.Duration;
 import org.springframework.beans.factory.ObjectProvider;
@@ -70,8 +71,13 @@ public class NatsAutoConfiguration {
     public NatsTemplate natsTemplate(
             Connection connection,
             NatsMessageCodec codec,
-            NatsProperties properties) {
-        return new DefaultNatsTemplate(connection, codec, properties.getCore().getRequestTimeout());
+            NatsProperties properties,
+            ObjectProvider<NatsMetricsRecorder> metricsRecorderProvider) {
+        return new DefaultNatsTemplate(
+                connection,
+                codec,
+                properties.getCore().getRequestTimeout(),
+                metricsRecorderProvider.getIfAvailable(NatsMetricsRecorder::noop));
     }
 
     @Bean

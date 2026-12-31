@@ -13,8 +13,10 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.codingox.nats.codec.NatsMessageCodec;
+import io.github.codingox.nats.observability.NatsMetricsRecorder;
 import io.github.codingox.nats.exception.NatsConnectionException;
 import io.github.codingox.nats.exception.NatsNoRespondersException;
 import io.github.codingox.nats.exception.NatsRemoteException;
@@ -45,14 +47,24 @@ public class DefaultNatsTemplate implements NatsTemplate {
     private final Connection connection;
     private final NatsMessageCodec codec;
     private final Duration defaultRequestTimeout;
+    private final NatsMetricsRecorder metricsRecorder;
 
     public DefaultNatsTemplate(
             Connection connection,
             NatsMessageCodec codec,
             Duration defaultRequestTimeout) {
+        this(connection, codec, defaultRequestTimeout, NatsMetricsRecorder.noop());
+    }
+
+    public DefaultNatsTemplate(
+            Connection connection,
+            NatsMessageCodec codec,
+            Duration defaultRequestTimeout,
+            @Nullable NatsMetricsRecorder metricsRecorder) {
         this.connection = Objects.requireNonNull(connection, "connection must not be null");
         this.codec = Objects.requireNonNull(codec, "codec must not be null");
         this.defaultRequestTimeout = validatePositiveDuration(defaultRequestTimeout, "defaultRequestTimeout");
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : NatsMetricsRecorder.noop();
     }
 
     @Override
@@ -62,18 +74,25 @@ public class DefaultNatsTemplate implements NatsTemplate {
 
     @Override
     public void publish(String subject, @Nullable Object payload, @Nullable Headers headers) {
-        NatsSubjectMatcher.validateSubject(subject, false);
-        byte[] body = encodePayload(payload);
-        Headers headersCopy = copyHeadersIfPresent(headers);
+        long startNanos = System.nanoTime();
+        String outcome = "error";
         try {
-            if (headersCopy != null) {
-                connection.publish(subject, headersCopy, body);
-            } else {
-                connection.publish(subject, body);
+            NatsSubjectMatcher.validateSubject(subject, false);
+            byte[] body = encodePayload(payload);
+            Headers headersCopy = copyHeadersIfPresent(headers);
+            try {
+                if (headersCopy != null) {
+                    connection.publish(subject, headersCopy, body);
+                } else {
+                    connection.publish(subject, body);
+                }
+            } catch (IllegalStateException ex) {
+                throw new NatsConnectionException(
+                        "Failed to publish NATS message to subject '" + subject + "': " + ex.getMessage(), ex);
             }
-        } catch (IllegalStateException ex) {
-            throw new NatsConnectionException(
-                    "Failed to publish NATS message to subject '" + subject + "': " + ex.getMessage(), ex);
+            outcome = "success";
+        } finally {
+            metricsRecorder.recordCorePublish(outcome, System.nanoTime() - startNanos);
         }
     }
 
@@ -136,17 +155,31 @@ public class DefaultNatsTemplate implements NatsTemplate {
             @Nullable Object payload,
             ResolvableType targetType,
             @Nullable RequestOptions options) {
-        NatsSubjectMatcher.validateSubject(subject, false);
-        Duration effectiveTimeout = resolveTimeout(options);
-        Headers headersCopy = options != null ? copyHeadersIfPresent(options.headers()) : null;
-        byte[] body = encodePayload(payload);
+        long startNanos = System.nanoTime();
+        AtomicBoolean recorded = new AtomicBoolean(false);
+        Duration effectiveTimeout;
+        Headers headersCopy;
+        byte[] body;
+        try {
+            NatsSubjectMatcher.validateSubject(subject, false);
+            effectiveTimeout = resolveTimeout(options);
+            headersCopy = options != null ? copyHeadersIfPresent(options.headers()) : null;
+            body = encodePayload(payload);
+        } catch (Throwable ex) {
+            recordRequestOnce(recorded, startNanos, "error");
+            throw ex;
+        }
 
         CompletableFuture<Message> rawFuture;
         try {
             rawFuture = connection.requestWithTimeout(subject, headersCopy, body, effectiveTimeout);
         } catch (IllegalStateException ex) {
+            recordRequestOnce(recorded, startNanos, "error");
             return CompletableFuture.failedFuture(new NatsConnectionException(
                     "Failed to send NATS request to subject '" + subject + "': " + ex.getMessage(), ex));
+        } catch (Throwable ex) {
+            recordRequestOnce(recorded, startNanos, "error");
+            throw ex;
         }
 
         CompletableFuture<T> result = new CompletableFuture<>();
@@ -167,24 +200,51 @@ public class DefaultNatsTemplate implements NatsTemplate {
                         if (unwrapped instanceof TimeoutException) {
                             rawFuture.cancel(false);
                         }
-                        result.completeExceptionally(
-                                translateRequestFailure(subject, effectiveTimeout, rawFuture, unwrapped));
+                        RuntimeException translated = translateRequestFailure(subject, effectiveTimeout, rawFuture, unwrapped);
+                        recordRequestOnce(recorded, startNanos, classifyRequestOutcome(translated));
+                        result.completeExceptionally(translated);
                         return;
                     }
                     try {
-                        result.complete(decodeResponse(subject, message, effectiveTimeout, targetType));
+                        T decoded = decodeResponse(subject, message, effectiveTimeout, targetType);
+                        recordRequestOnce(recorded, startNanos, "success");
+                        result.complete(decoded);
                     } catch (Throwable decodeError) {
+                        recordRequestOnce(recorded, startNanos, classifyRequestOutcome(decodeError));
                         result.completeExceptionally(decodeError);
                     }
                 });
-        // 当外部调用方直接取消返回的 Future 时，同步取消 relay 定时器与底层请求 Future
+        // 当外部调用方直接取消返回的 Future 时，优先记录 cancelled 并同步取消 relay 定时器与底层请求 Future
         result.whenComplete((ignored, error) -> {
             if (result.isCancelled()) {
+                recordRequestOnce(recorded, startNanos, "cancelled");
                 relay.cancel(false);
                 rawFuture.cancel(false);
             }
         });
         return result;
+    }
+
+    private void recordRequestOnce(AtomicBoolean recorded, long startNanos, String outcome) {
+        if (recorded.compareAndSet(false, true)) {
+            metricsRecorder.recordCoreRequest(outcome, System.nanoTime() - startNanos);
+        }
+    }
+
+    private static String classifyRequestOutcome(Throwable error) {
+        if (error instanceof NatsRequestTimeoutException) {
+            return "timeout";
+        }
+        if (error instanceof NatsNoRespondersException) {
+            return "no_responders";
+        }
+        if (error instanceof NatsRemoteException) {
+            return "remote_error";
+        }
+        if (error instanceof CancellationException) {
+            return "cancelled";
+        }
+        return "error";
     }
 
     private static Throwable unwrapCompletionError(Throwable error) {
