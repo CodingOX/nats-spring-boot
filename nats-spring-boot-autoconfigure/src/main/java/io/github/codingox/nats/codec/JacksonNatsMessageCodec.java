@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-// SPDX-License-Identifier: LicenseRef-MITNC-1.1
-// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
-
 package io.github.codingox.nats.codec;
 
 import java.nio.charset.StandardCharsets;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.type.TypeFactory;
 import io.github.codingox.nats.exception.NatsSerializationException;
@@ -31,10 +30,11 @@ public class JacksonNatsMessageCodec implements NatsMessageCodec {
     private final ObjectMapper objectMapper;
 
     /**
-     * 通过 {@link ObjectProvider} 懒解析容器 {@link ObjectMapper}，无可用 Bean 时内部自建。
+     * 通过 {@link ObjectProvider#getIfUnique()} 懒解析容器 {@link ObjectMapper}：
+     * 存在唯一（或带 {@code @Primary}）Bean 时直接复用；无可用或存在多实例歧义时安全回退至内部自建实例。
      */
     public JacksonNatsMessageCodec(ObjectProvider<ObjectMapper> objectMapperProvider) {
-        ObjectMapper existing = objectMapperProvider != null ? objectMapperProvider.getIfAvailable() : null;
+        ObjectMapper existing = objectMapperProvider != null ? objectMapperProvider.getIfUnique() : null;
         this.objectMapper = existing != null ? existing : createDefaultObjectMapper();
     }
 
@@ -45,9 +45,15 @@ public class JacksonNatsMessageCodec implements NatsMessageCodec {
         this.objectMapper = objectMapper != null ? objectMapper : createDefaultObjectMapper();
     }
 
+    /**
+     * 内部自建 {@link JsonMapper} 时对齐 Spring Boot 默认行为：
+     * 禁用未知字段报错与时间戳序列化，确保与 Web 服务之间消息演进与 ISO-8601 时间格式一致。
+     */
     private static ObjectMapper createDefaultObjectMapper() {
         return JsonMapper.builder()
                 .findAndAddModules()
+                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
                 .build();
     }
 

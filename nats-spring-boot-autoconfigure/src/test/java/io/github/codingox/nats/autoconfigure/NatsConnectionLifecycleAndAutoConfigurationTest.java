@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-// SPDX-License-Identifier: LicenseRef-MITNC-1.1
-// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
-
 package io.github.codingox.nats.autoconfigure;
 
 import java.time.Duration;
@@ -61,6 +58,7 @@ class NatsConnectionLifecycleAndAutoConfigurationTest {
 
         NatsConnectionLifecycle healthyLifecycle = new NatsConnectionLifecycle(
                 healthyConn, Duration.ofSeconds(4), true);
+        assertThat(healthyLifecycle.getPhase()).isEqualTo(NatsConnectionLifecycle.PHASE);
         healthyLifecycle.start();
         healthyLifecycle.stop();
         // 二次 stop / destroy 必须幂等，不重复 drain
@@ -69,6 +67,19 @@ class NatsConnectionLifecycleAndAutoConfigurationTest {
 
         verify(healthyConn, times(1)).drain(Duration.ofSeconds(4));
         verify(healthyConn, never()).close();
+
+        // 1b) drain 返回 false 时不抛异常且兜底 close()
+        Connection falseDrainConn = mock(Connection.class);
+        when(falseDrainConn.getStatus()).thenReturn(Connection.Status.CONNECTED);
+        when(falseDrainConn.drain(Duration.ofSeconds(2)))
+                .thenReturn(CompletableFuture.completedFuture(Boolean.FALSE));
+
+        NatsConnectionLifecycle falseDrainLifecycle = new NatsConnectionLifecycle(
+                falseDrainConn, Duration.ofSeconds(2), true);
+        falseDrainLifecycle.start();
+        falseDrainLifecycle.stop();
+        verify(falseDrainConn, times(1)).drain(Duration.ofSeconds(2));
+        verify(falseDrainConn, times(1)).close();
 
         // 2) drain 抛出 TimeoutException 时安全兜底 close()
         Connection timeoutConn = mock(Connection.class);

@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-// SPDX-License-Identifier: LicenseRef-MITNC-1.1
-// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
-
 package io.github.codingox.nats.autoconfigure;
 
 import java.nio.charset.StandardCharsets;
@@ -37,7 +34,7 @@ class NatsCodecAutoConfigurationTest {
     @Test
     void shouldFallbackToDefaultCodecWhenJacksonAbsent() {
         contextRunner
-                .withClassLoader(new FilteredClassLoader(ObjectMapper.class))
+                .withClassLoader(new FilteredClassLoader("com.fasterxml.jackson"))
                 .run(context -> {
                     assertThat(context).hasSingleBean(NatsMessageCodec.class);
                     assertThat(context.getBean(NatsMessageCodec.class))
@@ -81,6 +78,21 @@ class NatsCodecAutoConfigurationTest {
     }
 
     @Test
+    void shouldFallbackToInternalMapperWhenMultipleNonPrimaryObjectMappersExist() {
+        contextRunner
+                .withUserConfiguration(MultipleObjectMappersConfig.class)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(NatsMessageCodec.class);
+                    NatsMessageCodec codec = context.getBean(NatsMessageCodec.class);
+                    assertThat(codec).isInstanceOf(JacksonNatsMessageCodec.class);
+                    // 回退内部默认驼峰 JsonMapper，而非因 NoUniqueBeanDefinitionException 阻断启动
+                    String json = new String(codec.encode(new SampleDto("ORD-MULTI")), StandardCharsets.UTF_8);
+                    assertThat(json).contains("\"orderId\":\"ORD-MULTI\"");
+                });
+    }
+
+    @Test
     void shouldNotAutoConfigureCodecWhenNatsDisabled() {
         contextRunner
                 .withPropertyValues("nats.enabled=false")
@@ -92,6 +104,19 @@ class NatsCodecAutoConfigurationTest {
         @Bean
         ObjectMapper objectMapper() {
             return new ObjectMapper().setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class MultipleObjectMappersConfig {
+        @Bean
+        ObjectMapper firstObjectMapper() {
+            return new ObjectMapper().setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
+        }
+
+        @Bean
+        ObjectMapper secondObjectMapper() {
+            return new ObjectMapper().setPropertyNamingStrategy(PropertyNamingStrategies.UPPER_CAMEL_CASE);
         }
     }
 

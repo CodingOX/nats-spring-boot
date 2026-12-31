@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-// SPDX-License-Identifier: LicenseRef-MITNC-1.1
-// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
-
 package io.github.codingox.nats.connection;
 
 import java.io.OutputStream;
@@ -213,8 +210,11 @@ class NatsConnectionFactoryTest {
     }
 
     @Test
-    void shouldWrapConnectFailureInNatsConnectionException() {
+    void shouldWrapConnectFailureAndSanitizeEmbeddedUrlCredentials() {
         NatsProperties properties = new NatsProperties();
+        properties.setServers(List.of(
+                "nats://admin:top-secret-pass@127.0.0.1:4222",
+                "nats://my-secret-token@127.0.0.1:4223"));
         NatsConnectionFactory factory = new NatsConnectionFactory(
                 properties,
                 validator,
@@ -222,13 +222,53 @@ class NatsConnectionFactoryTest {
                 new DefaultResourceLoader(),
                 List.of(),
                 options -> {
-                    throw new java.io.IOException("connection refused");
+                    throw new java.io.IOException(
+                            "Unable to connect to nats://admin:top-secret-pass@127.0.0.1:4222");
                 });
 
         assertThatThrownBy(factory::createConnection)
                 .isInstanceOf(NatsConnectionException.class)
                 .hasMessageContaining("连接 NATS 服务失败")
+                .hasMessageContaining("nats://***@127.0.0.1:4222")
+                .hasMessageContaining("nats://***@127.0.0.1:4223")
+                .hasMessageNotContaining("top-secret-pass")
+                .hasMessageNotContaining("my-secret-token")
                 .hasCauseInstanceOf(java.io.IOException.class);
+    }
+
+    @Test
+    void shouldRestoreInterruptFlagWhenConnectInterrupted() {
+        NatsProperties properties = new NatsProperties();
+        properties.setServers(List.of("nats://user:hidden@127.0.0.1:4222"));
+        NatsConnectionFactory factory = new NatsConnectionFactory(
+                properties,
+                validator,
+                new MockEnvironment(),
+                new DefaultResourceLoader(),
+                List.of(),
+                options -> {
+                    throw new InterruptedException("connect interrupted");
+                });
+
+        try {
+            assertThatThrownBy(factory::createConnection)
+                    .isInstanceOf(NatsConnectionException.class)
+                    .hasMessageContaining("nats://***@127.0.0.1:4222")
+                    .hasMessageNotContaining("hidden");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void shouldRejectInvalidLocalResourcePathWithNatsConfigurationException() {
+        NatsProperties properties = new NatsProperties();
+        properties.getAuth().setCredentialsFile("bad\u0000path.creds");
+
+        assertThatThrownBy(() -> newFactory(properties).buildOptions())
+                .isInstanceOf(NatsConfigurationException.class)
+                .hasMessageContaining("credentials-file");
     }
 
     private NatsConnectionFactory newFactory(NatsProperties properties) {

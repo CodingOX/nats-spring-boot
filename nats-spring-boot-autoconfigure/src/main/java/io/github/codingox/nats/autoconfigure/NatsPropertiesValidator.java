@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-// SPDX-License-Identifier: LicenseRef-MITNC-1.1
-// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
-
 package io.github.codingox.nats.autoconfigure;
 
 import java.time.Duration;
@@ -97,7 +94,7 @@ public class NatsPropertiesValidator {
     }
 
     private void validateTls(NatsProperties.Tls tls) {
-        if (tls.isInsecure()) {
+        if (tls.isEnabled() && tls.isInsecure()) {
             log.warn("检测到 nats.tls.insecure=true，已跳过服务端 TLS 证书校验；该选项仅限本地测试环境使用，生产环境请务必关闭。");
         }
     }

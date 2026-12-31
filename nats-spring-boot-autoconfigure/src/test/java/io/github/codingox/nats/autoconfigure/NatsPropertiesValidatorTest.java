@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-// SPDX-License-Identifier: LicenseRef-MITNC-1.1
-// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
-
 package io.github.codingox.nats.autoconfigure;
 
 import java.time.Duration;
@@ -173,7 +170,14 @@ class NatsPropertiesValidatorTest {
     }
 
     @Test
-    void shouldLogWarningWhenTlsInsecureEnabled(CapturedOutput output) {
+    void shouldLogWarningOnlyWhenTlsAndInsecureBothEnabled(CapturedOutput output) {
+        // tls.enabled=false 时即使 insecure=true 也不应误报“已跳过 TLS 证书校验”
+        NatsProperties tlsDisabled = new NatsProperties();
+        tlsDisabled.getTls().setEnabled(false);
+        tlsDisabled.getTls().setInsecure(true);
+        assertThatCode(() -> validator.validate(tlsDisabled)).doesNotThrowAnyException();
+        assertThat(output.getOut() + output.getErr()).doesNotContain("nats.tls.insecure=true");
+
         NatsProperties properties = new NatsProperties();
         properties.getTls().setEnabled(true);
         properties.getTls().setInsecure(true);

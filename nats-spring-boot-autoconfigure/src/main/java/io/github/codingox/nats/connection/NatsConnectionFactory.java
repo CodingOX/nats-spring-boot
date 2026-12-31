@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-// SPDX-License-Identifier: LicenseRef-MITNC-1.1
-// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
-
 package io.github.codingox.nats.connection;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
@@ -17,6 +15,7 @@ import java.security.SecureRandom;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
@@ -39,6 +38,7 @@ import org.springframework.core.env.Environment;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.ResourceLoader;
 import org.springframework.lang.Nullable;
+import org.springframework.util.ResourceUtils;
 import org.springframework.util.StringUtils;
 
 /**
@@ -51,6 +51,9 @@ import org.springframework.util.StringUtils;
 public class NatsConnectionFactory {
 
     static final String DEFAULT_CONNECTION_NAME = "nats-spring-app";
+
+    /** 匹配 URI 中的 scheme://userInfo@ 段，用于在日志和异常消息中脱敏内嵌账密或 Token */
+    private static final Pattern URI_USERINFO_PATTERN = Pattern.compile("([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\\s]+)@");
 
     private final NatsProperties properties;
     private final NatsPropertiesValidator validator;
@@ -131,10 +134,13 @@ public class NatsConnectionFactory {
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new NatsConnectionException(
-                    "连接 NATS 服务时线程被中断，servers=" + properties.getServers(), ex);
+                    "连接 NATS 服务时线程被中断，servers=" + sanitizeServers(properties.getServers()), ex);
         } catch (IOException | RuntimeException ex) {
+            String safeCauseMessage = sanitizeCredentials(ex.getMessage());
             throw new NatsConnectionException(
-                    "连接 NATS 服务失败，servers=" + properties.getServers() + ": " + ex.getMessage(), ex);
+                    "连接 NATS 服务失败，servers=" + sanitizeServers(properties.getServers())
+                            + (safeCauseMessage != null ? ": " + safeCauseMessage : ""),
+                    ex);
         }
     }
 
@@ -278,7 +284,7 @@ public class NatsConnectionFactory {
      */
     private byte[] readResourceBytes(String location, String propertyName) {
         String trimmed = location.trim();
-        Resource resource = resolveResource(trimmed);
+        Resource resource = resolveResource(trimmed, propertyName);
         if (!resource.exists()) {
             throw new NatsConfigurationException(propertyName + " 指定的资源不存在: " + trimmed);
         }
@@ -290,14 +296,34 @@ public class NatsConnectionFactory {
         }
     }
 
-    private Resource resolveResource(String location) {
-        if (!location.contains(":")) {
-            Path localPath = Path.of(location);
-            if (Files.exists(localPath)) {
-                return resourceLoader.getResource(localPath.toUri().toString());
+    private Resource resolveResource(String location, String propertyName) {
+        // 使用 ResourceUtils.isUrl 区分 classpath:/file:/http: 等协议前缀，兼容 Windows 盘符路径（如 C:\...）
+        if (!ResourceUtils.isUrl(location)) {
+            try {
+                Path localPath = Path.of(location);
+                if (Files.exists(localPath)) {
+                    return resourceLoader.getResource(localPath.toUri().toString());
+                }
+            } catch (InvalidPathException ex) {
+                throw new NatsConfigurationException(
+                        propertyName + " 指定的本地路径非法 (" + location + "): " + ex.getMessage(), ex);
             }
         }
         return resourceLoader.getResource(location);
+    }
+
+    private static List<String> sanitizeServers(List<String> servers) {
+        return servers.stream()
+                .map(NatsConnectionFactory::sanitizeCredentials)
+                .toList();
+    }
+
+    @Nullable
+    private static String sanitizeCredentials(@Nullable String text) {
+        if (text == null || !text.contains("@")) {
+            return text;
+        }
+        return URI_USERINFO_PATTERN.matcher(text).replaceAll("$1***@");
     }
 
     @Nullable

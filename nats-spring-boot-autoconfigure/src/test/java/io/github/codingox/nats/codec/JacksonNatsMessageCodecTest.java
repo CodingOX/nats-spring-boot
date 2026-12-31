@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-// SPDX-License-Identifier: LicenseRef-MITNC-1.1
-// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
-
 package io.github.codingox.nats.codec;
 
 import java.lang.reflect.Method;
@@ -73,6 +70,10 @@ class JacksonNatsMessageCodecTest {
         Map<String, List<OrderEvent>> payload = Map.of("batch-1", List.of(event));
 
         byte[] bytes = codec.encode(payload);
+        String rawJson = new String(bytes, StandardCharsets.UTF_8);
+        // 自建 JsonMapper 需与 Spring Boot 默认保持一致：时间按 ISO-8601 字符串输出而非数值时间戳
+        assertThat(rawJson).contains("\"2026-12-31T08:00:00Z\"");
+
         ResolvableType mapType = ResolvableType.forType(new ParameterizedTypeReference<Map<String, List<OrderEvent>>>() {
         });
 
@@ -81,6 +82,16 @@ class JacksonNatsMessageCodecTest {
 
         assertThat(decoded).containsKey("batch-1");
         assertThat(decoded.get("batch-1")).containsExactly(event);
+
+        // 验证向后兼容：含未知额外 JSON 字段时不报错
+        byte[] forwardCompatJson = """
+                {"orderId":"ORD-2027","createdAt":"2026-12-31T09:00:00Z","remark":"OK","extraFutureField":"ignored"}
+                """.getBytes(StandardCharsets.UTF_8);
+        OrderEvent decodedCompat = (OrderEvent) codec.decode(
+                forwardCompatJson, ResolvableType.forClass(OrderEvent.class));
+        assertThat(decodedCompat).isNotNull();
+        assertThat(decodedCompat.orderId()).isEqualTo("ORD-2027");
+        assertThat(decodedCompat.createdAt()).isEqualTo(Instant.parse("2026-12-31T09:00:00Z"));
 
         // 验证 parameter-names 模块可反序列化非 Record 的单构造器不可变类
         byte[] valueBytes = codec.encode(new ImmutableValue("book", 3));
