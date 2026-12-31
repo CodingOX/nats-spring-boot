@@ -187,6 +187,8 @@ class NatsConnectionLifecycleAndAutoConfigurationTest {
                     assertThat(context).doesNotHaveBean(Connection.class);
                     assertThat(context).doesNotHaveBean(NatsConnectionLifecycle.class);
                     assertThat(context).doesNotHaveBean(NatsTemplate.class);
+                    assertThat(context).doesNotHaveBean(io.github.codingox.nats.listener.NatsListenerEndpointRegistry.class);
+                    assertThat(context).doesNotHaveBean(io.github.codingox.nats.core.ResponderErrorHandler.class);
                 });
     }
 

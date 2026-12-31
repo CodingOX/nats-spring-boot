@@ -125,6 +125,22 @@ class NatsPropertiesValidatorTest {
                 .isInstanceOf(NatsConfigurationException.class)
                 .hasMessageContaining("request-timeout");
 
+        NatsProperties zeroAsyncTimeout = new NatsProperties();
+        zeroAsyncTimeout.getCore().setAsyncTimeout(Duration.ZERO);
+        assertThatThrownBy(() -> validator.validate(zeroAsyncTimeout))
+                .isInstanceOf(NatsConfigurationException.class)
+                .hasMessageContaining("async-timeout");
+
+        NatsProperties negativeAsyncTimeout = new NatsProperties();
+        negativeAsyncTimeout.getCore().setAsyncTimeout(Duration.ofMillis(-10));
+        assertThatThrownBy(() -> validator.validate(negativeAsyncTimeout))
+                .isInstanceOf(NatsConfigurationException.class)
+                .hasMessageContaining("async-timeout");
+
+        NatsProperties validAsyncTimeout = new NatsProperties();
+        validAsyncTimeout.getCore().setAsyncTimeout(Duration.ofSeconds(3));
+        assertThatCode(() -> validator.validate(validAsyncTimeout)).doesNotThrowAnyException();
+
         NatsProperties zeroDrainTimeout = new NatsProperties();
         zeroDrainTimeout.getShutdown().setDrainTimeout(Duration.ZERO);
         assertThatThrownBy(() -> validator.validate(zeroDrainTimeout))
