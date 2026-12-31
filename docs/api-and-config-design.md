@@ -1,6 +1,6 @@
 # NATS Spring Boot 对外 API 与配置设计草案（v2 收口版）
 
-2026-12-31 · 经过一轮可靠性与契约评审后收口（待确认工程坐标后冻结进入实现）。背景与原则见[设计讨论纪要](./design-discussion.md)，术语见[项目词汇表](../GLOSSARY.md)。
+2026-12-31 · v2 定稿版（对外 API 与工程基线已冻结，进入分阶段实现）。背景与原则见[设计讨论纪要](./design-discussion.md)，术语见[项目词汇表](../GLOSSARY.md)。
 
 本文只聚焦**使用者直接接触的表面积与消费可靠性契约**：Template、注解、确认权矩阵、异步生命周期、重投边界、过载与停机、配置项和扩展点契约。坚持「默认完善、接口克制、复用 NATS 原生机制」。
 
@@ -555,10 +555,16 @@ boolean exhausted = effectiveMaxDeliver > 0 && deliveredCount >= effectiveMaxDel
 
 ---
 
-## 十、编码前唯一待确认项
+## 十、已冻结的工程基线与模块结构
 
-经本轮评审，`@NatsResponder` 默认 Queue Group（绑定 `spring.application.name` + `NO_QUEUE_GROUP` 显式关闭）与 `prefetch = concurrency`（本地未完成消息持有总量口径）均已确认。
-
-冻结对外 API 并初始化 Maven 项目前，仅需拍板以下 **1 项工程基线**：
-
-- **工程坐标与依赖基线**：Maven `groupId` / `artifactId`、Java 根包名、目标 Spring Boot 主力版本（如 `3.4.x` / `3.5.x` 及对应的 Jackson 2.x 兼容边界）。
+- **Maven 坐标**：`groupId = io.github.codingox`（对应 GitHub 命名空间 CodingOX），版本 `0.1.0-SNAPSHOT`
+- **Java 根包名**：`io.github.codingox.nats`
+- **多模块结构**：
+  - `nats-spring-boot-parent`（父 POM：统一 BOM、编译插件与依赖版本管理）
+  - `nats-spring-boot-autoconfigure`（核心公开 API、注解、配置属性、消费容器与自动装配）
+  - `nats-spring-boot-starter`（对外聚合 Starter：引入 `autoconfigure`、`spring-boot-starter`、`spring-boot-starter-json` 与 `io.nats:jnats`，不含 `spring-web`）
+- **运行与兼容基线**：
+  - **JDK 21 + Maven**
+  - **Spring Boot 3.5.x**（尽可能兼容 Spring Boot 3.x 整个主版本线，核心依赖仅使用 `spring-boot-autoconfigure` / `spring-core` 稳定 API）
+  - **Jackson 2.x 严格隔离**：`NatsMessageCodec` 公开接口零泄露 Jackson 类型，Jackson 2.x 仅封装在独立的条件装配实现中（`@ConditionalOnClass`），为后续适配 Spring Boot 4 / Jackson 3.x（`tools.jackson.*`）保留清晰扩展边界。
+  - **NATS 客户端**：`io.nats:jnats`（当前基线 `2.27.0`）
