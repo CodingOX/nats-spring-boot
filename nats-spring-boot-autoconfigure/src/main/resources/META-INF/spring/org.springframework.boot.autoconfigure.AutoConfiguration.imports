@@ -1,2 +1,3 @@
 io.github.codingox.nats.autoconfigure.NatsCodecAutoConfiguration
 io.github.codingox.nats.autoconfigure.NatsAutoConfiguration
+io.github.codingox.nats.autoconfigure.JetStreamAutoConfiguration

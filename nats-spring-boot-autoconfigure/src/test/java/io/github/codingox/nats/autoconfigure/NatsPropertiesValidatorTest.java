@@ -9,6 +9,7 @@ import java.util.List;
 
 import io.github.codingox.nats.annotation.StartPolicy;
 import io.github.codingox.nats.exception.NatsConfigurationException;
+import io.github.codingox.nats.jetstream.ProvisioningMode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.boot.test.system.CapturedOutput;
@@ -186,5 +187,71 @@ class NatsPropertiesValidatorTest {
         assertThat(output.getOut() + output.getErr())
                 .contains("WARN")
                 .contains("nats.tls.insecure=true");
+    }
+
+    @Test
+    void shouldRejectBothDomainAndPrefixConfigured() {
+        NatsProperties properties = new NatsProperties();
+        properties.getJetstream().setDomain("hub");
+        properties.getJetstream().setPrefix("CUSTOM.API");
+
+        assertThatThrownBy(() -> validator.validate(properties))
+                .isInstanceOf(NatsConfigurationException.class)
+                .hasMessageContaining("domain")
+                .hasMessageContaining("prefix");
+    }
+
+    @Test
+    void shouldRejectNullProvisioningModes() {
+        NatsProperties nullStreamMode = new NatsProperties();
+        nullStreamMode.getJetstream().setStreamProvisioning(null);
+        assertThatThrownBy(() -> validator.validate(nullStreamMode))
+                .isInstanceOf(NatsConfigurationException.class)
+                .hasMessageContaining("stream-provisioning");
+
+        NatsProperties nullConsumerMode = new NatsProperties();
+        nullConsumerMode.getJetstream().setConsumerProvisioning(null);
+        assertThatThrownBy(() -> validator.validate(nullConsumerMode))
+                .isInstanceOf(NatsConfigurationException.class)
+                .hasMessageContaining("consumer-provisioning");
+    }
+
+    @Test
+    void shouldRejectInvalidStaticStreamMappings() {
+        NatsProperties blankName = new NatsProperties();
+        NatsProperties.StreamMapping m1 = new NatsProperties.StreamMapping();
+        m1.setName("  ");
+        m1.setSubjects(List.of("order.>"));
+        blankName.getJetstream().setStreams(List.of(m1));
+        assertThatThrownBy(() -> validator.validate(blankName))
+                .isInstanceOf(NatsConfigurationException.class)
+                .hasMessageContaining("streams");
+
+        NatsProperties emptySubjects = new NatsProperties();
+        NatsProperties.StreamMapping m2 = new NatsProperties.StreamMapping();
+        m2.setName("ORDERS");
+        m2.setSubjects(List.of());
+        emptySubjects.getJetstream().setStreams(List.of(m2));
+        assertThatThrownBy(() -> validator.validate(emptySubjects))
+                .isInstanceOf(NatsConfigurationException.class)
+                .hasMessageContaining("ORDERS");
+
+        NatsProperties invalidSubject = new NatsProperties();
+        NatsProperties.StreamMapping m3 = new NatsProperties.StreamMapping();
+        m3.setName("ORDERS");
+        m3.setSubjects(List.of("order.>.bad"));
+        invalidSubject.getJetstream().setStreams(List.of(m3));
+        assertThatThrownBy(() -> validator.validate(invalidSubject))
+                .isInstanceOf(NatsConfigurationException.class)
+                .hasMessageContaining("order.>.bad");
+
+        NatsProperties valid = new NatsProperties();
+        NatsProperties.StreamMapping m4 = new NatsProperties.StreamMapping();
+        m4.setName("ORDERS");
+        m4.setSubjects(List.of("order.>", "audit.*"));
+        valid.getJetstream().setStreamProvisioning(ProvisioningMode.BIND_ONLY);
+        valid.getJetstream().setConsumerProvisioning(ProvisioningMode.CREATE_IF_ABSENT);
+        valid.getJetstream().setStreams(List.of(m4));
+        assertThatCode(() -> validator.validate(valid)).doesNotThrowAnyException();
     }
 }

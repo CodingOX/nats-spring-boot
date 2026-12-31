@@ -9,6 +9,7 @@ import java.util.List;
 
 import io.github.codingox.nats.annotation.StartPolicy;
 import io.github.codingox.nats.exception.NatsConfigurationException;
+import io.github.codingox.nats.jetstream.support.NatsSubjectMatcher;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.springframework.util.StringUtils;
@@ -117,6 +118,17 @@ public class NatsPropertiesValidator {
     }
 
     private void validateJetStream(NatsProperties.JetStream jetStream) {
+        if (StringUtils.hasText(jetStream.getDomain()) && StringUtils.hasText(jetStream.getPrefix())) {
+            throw new NatsConfigurationException(
+                    "nats.jetstream.domain 与 nats.jetstream.prefix 互斥，不能同时配置");
+        }
+        if (jetStream.getStreamProvisioning() == null) {
+            throw new NatsConfigurationException("nats.jetstream.stream-provisioning 不能为空");
+        }
+        if (jetStream.getConsumerProvisioning() == null) {
+            throw new NatsConfigurationException("nats.jetstream.consumer-provisioning 不能为空");
+        }
+        validateStreamMappings(jetStream.getStreams());
         requirePositive(jetStream.getPublishTimeout(), "nats.jetstream.publish-timeout");
 
         NatsProperties.Consumer consumer = jetStream.getConsumer();
@@ -158,6 +170,33 @@ public class NatsPropertiesValidator {
             throw new NatsConfigurationException(
                     "nats.jetstream.consumer.retry.multiplier 必须 >= 1.0 且为有限数值，当前值: "
                             + retry.getMultiplier());
+        }
+    }
+
+    private void validateStreamMappings(List<NatsProperties.StreamMapping> streams) {
+        if (streams == null || streams.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < streams.size(); i++) {
+            NatsProperties.StreamMapping mapping = streams.get(i);
+            if (mapping == null || !StringUtils.hasText(mapping.getName())) {
+                throw new NatsConfigurationException(
+                        "nats.jetstream.streams[" + i + "].name 不能为空白字符串");
+            }
+            List<String> subjects = mapping.getSubjects();
+            if (subjects == null || subjects.isEmpty()) {
+                throw new NatsConfigurationException(
+                        "nats.jetstream.streams[" + i + "] ('" + mapping.getName()
+                                + "') 的 subjects 不能为空");
+            }
+            for (int j = 0; j < subjects.size(); j++) {
+                String subject = subjects.get(j);
+                if (!NatsSubjectMatcher.isValidSubject(subject)) {
+                    throw new NatsConfigurationException(
+                            "nats.jetstream.streams[" + i + "].subjects[" + j + "] ('"
+                                    + subject + "') 不是合法的 NATS subject");
+                }
+            }
         }
     }
 
