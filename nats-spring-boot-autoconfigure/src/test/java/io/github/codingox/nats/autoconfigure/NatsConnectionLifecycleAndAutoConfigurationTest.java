@@ -12,7 +12,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.codingox.nats.connection.NatsConnectionFactory;
 import io.github.codingox.nats.connection.NatsConnectionLifecycle;
+import io.github.codingox.nats.core.DefaultNatsTemplate;
+import io.github.codingox.nats.core.NatsTemplate;
 import io.github.codingox.nats.exception.NatsConnectionException;
+import io.github.codingox.nats.exception.NatsRequestTimeoutException;
 import io.nats.client.Connection;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
@@ -183,6 +186,39 @@ class NatsConnectionLifecycleAndAutoConfigurationTest {
                     assertThat(context).doesNotHaveBean(NatsConnectionFactory.class);
                     assertThat(context).doesNotHaveBean(Connection.class);
                     assertThat(context).doesNotHaveBean(NatsConnectionLifecycle.class);
+                    assertThat(context).doesNotHaveBean(NatsTemplate.class);
+                });
+    }
+
+    @Test
+    void shouldAutoConfigureDefaultNatsTemplateWithConfiguredTimeoutAndAllowOverride() {
+        Connection externalConnection = mock(Connection.class);
+        when(externalConnection.getStatus()).thenReturn(Connection.Status.CONNECTED);
+        when(externalConnection.requestWithTimeout(any(), any(), any(), any()))
+                .thenReturn(new CompletableFuture<>());
+
+        // 1) 默认装配 DefaultNatsTemplate 并绑定 nats.core.request-timeout
+        contextRunner
+                .withPropertyValues("nats.core.request-timeout=120ms")
+                .withBean("externalConnection", Connection.class, () -> externalConnection, bd -> bd.setDestroyMethodName(""))
+                .run(context -> {
+                    assertThat(context).hasSingleBean(NatsTemplate.class);
+                    NatsTemplate template = context.getBean(NatsTemplate.class);
+                    assertThat(template).isInstanceOf(DefaultNatsTemplate.class);
+                    assertThatThrownBy(() -> template.request("orders.timeout", "ping", String.class))
+                            .isInstanceOf(NatsRequestTimeoutException.class)
+                            .satisfies(ex -> assertThat(((NatsRequestTimeoutException) ex).getTimeout())
+                                    .isEqualTo(Duration.ofMillis(120)));
+                });
+
+        // 2) 自定义 NatsTemplate Bean 时生效 @ConditionalOnMissingBean，不被 Starter 覆盖
+        NatsTemplate customTemplate = mock(NatsTemplate.class);
+        contextRunner
+                .withBean("externalConnection", Connection.class, () -> externalConnection, bd -> bd.setDestroyMethodName(""))
+                .withBean("customNatsTemplate", NatsTemplate.class, () -> customTemplate)
+                .run(context -> {
+                    assertThat(context).hasSingleBean(NatsTemplate.class);
+                    assertThat(context.getBean(NatsTemplate.class)).isSameAs(customTemplate);
                 });
     }
 

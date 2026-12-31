@@ -3,8 +3,11 @@
 
 package io.github.codingox.nats.autoconfigure;
 
+import io.github.codingox.nats.codec.NatsMessageCodec;
 import io.github.codingox.nats.connection.NatsConnectionFactory;
 import io.github.codingox.nats.connection.NatsConnectionLifecycle;
+import io.github.codingox.nats.core.DefaultNatsTemplate;
+import io.github.codingox.nats.core.NatsTemplate;
 import io.nats.client.Connection;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -54,6 +57,15 @@ public class NatsAutoConfiguration {
                 environment,
                 resourceLoader,
                 customizersProvider.orderedStream().toList());
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(NatsTemplate.class)
+    public NatsTemplate natsTemplate(
+            Connection connection,
+            NatsMessageCodec codec,
+            NatsProperties properties) {
+        return new DefaultNatsTemplate(connection, codec, properties.getCore().getRequestTimeout());
     }
 
     /**
