@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.codingox.nats.annotation.JetStreamListener;
 import io.github.codingox.nats.exception.JetStreamException;
@@ -23,6 +24,9 @@ import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Lazy;
+import org.springframework.context.annotation.Scope;
+import org.springframework.context.annotation.ScopedProxyMode;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -182,6 +186,50 @@ class JetStreamAutoConfigurationTest {
                 });
     }
 
+    @Test
+    void disabledJetStreamGuardDoesNotInitLazyUnrelatedBeanAndCatchesLazyListener() {
+        Connection mockConnection = mock(Connection.class);
+        AtomicBoolean lazyInit = new AtomicBoolean(false);
+
+        contextRunner
+                .withBean(Connection.class, () -> mockConnection)
+                .withBean("lazyInitFlag", AtomicBoolean.class, () -> lazyInit)
+                .withUserConfiguration(LazyUnrelatedConfig.class)
+                .withPropertyValues("nats.jetstream.enabled=false")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(lazyInit).isFalse();
+                });
+
+        contextRunner
+                .withBean(Connection.class, () -> mockConnection)
+                .withUserConfiguration(LazyListenerConfig.class)
+                .withPropertyValues("nats.jetstream.enabled=false")
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .isInstanceOf(NatsConfigurationException.class)
+                            .hasMessageContaining("lazyListener")
+                            .hasMessageContaining("onLazyOrder");
+                });
+    }
+
+    @Test
+    void disabledJetStreamGuardCatchesScopedInterfaceProxyListener() {
+        Connection mockConnection = mock(Connection.class);
+        contextRunner
+                .withBean(Connection.class, () -> mockConnection)
+                .withUserConfiguration(ScopedProxyListenerConfig.class)
+                .withPropertyValues("nats.jetstream.enabled=false")
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .isInstanceOf(NatsConfigurationException.class)
+                            .hasMessageContaining("proxiedListener")
+                            .hasMessageContaining("onProxiedOrder");
+                });
+    }
+
     @Configuration(proxyBeanMethods = false)
     static class ListenerConfig {
 
@@ -195,6 +243,56 @@ class JetStreamAutoConfigurationTest {
 
         @JetStreamListener(subject = "order.created")
         public void onOrderCreated(String payload) {
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class LazyUnrelatedConfig {
+
+        @Bean
+        @Lazy
+        String lazyUnrelated(AtomicBoolean lazyInitFlag) {
+            lazyInitFlag.set(true);
+            return "should-not-init";
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class LazyListenerConfig {
+
+        @Bean
+        @Lazy
+        LazySampleListener lazyListener() {
+            return new LazySampleListener();
+        }
+    }
+
+    static class LazySampleListener {
+
+        @JetStreamListener(subject = "order.lazy")
+        public void onLazyOrder(String payload) {
+        }
+    }
+
+    interface ScopedListenerApi {
+        void onProxiedOrder(String payload);
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class ScopedProxyListenerConfig {
+
+        @Bean
+        @Scope(proxyMode = ScopedProxyMode.INTERFACES)
+        ScopedListenerApi proxiedListener() {
+            return new ScopedListenerImpl();
+        }
+    }
+
+    static class ScopedListenerImpl implements ScopedListenerApi {
+
+        @Override
+        @JetStreamListener(subject = "order.proxied")
+        public void onProxiedOrder(String payload) {
         }
     }
 }

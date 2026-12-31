@@ -11,6 +11,10 @@ import io.nats.client.api.ConsumerConfiguration;
  * 允许注册多个 Bean（按 Spring {@code @Order} 顺序依次执行），
  * 仅在 {@code CREATE_IF_ABSENT} 且服务端尚不存在该 Consumer 时触发；已有 Consumer 绝不调用。
  * 所有定制器执行完毕后，Starter 会强制复检 Pull、Explicit ACK 与 Filter Subject 等核心语义约束。
+ * <p>
+ * <b>jnats 行为警示：</b>jnats 2.27.0 的 {@code ConsumerConfiguration.Builder.maxDeliver}
+ * 会将 {@code <= 0}（含 {@code 0} 与 {@code -2}）静默归一化为 {@code -1}（无限重投），
+ * 定制器应避免传入 {@code 0} 或 {@code < -1}，以免意外开启无限重投。
  */
 @FunctionalInterface
 public interface JetStreamConsumerCustomizer {

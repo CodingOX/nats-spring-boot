@@ -147,10 +147,7 @@ public class JetStreamAutoConfiguration {
         public SmartInitializingSingleton jetStreamDisabledListenerGuard(ListableBeanFactory beanFactory) {
             return () -> {
                 for (String beanName : beanFactory.getBeanDefinitionNames()) {
-                    // 跳过 scoped proxy 目标定义，避免重复扫描或误触发作用域解析
-                    if (beanName.startsWith("scopedTarget.")) {
-                        continue;
-                    }
+                    // 不跳过 scopedTarget.*，以便识别 ScopedProxyMode.INTERFACES 实现类上的 @JetStreamListener
                     if (beanFactory instanceof ConfigurableListableBeanFactory clbf
                             && clbf.containsBeanDefinition(beanName)) {
                         BeanDefinition bd = clbf.getBeanDefinition(beanName);

@@ -3,10 +3,12 @@
 
 package io.github.codingox.nats.jetstream;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import io.github.codingox.nats.annotation.StartPolicy;
@@ -14,9 +16,11 @@ import io.github.codingox.nats.autoconfigure.JetStreamAutoConfiguration;
 import io.github.codingox.nats.autoconfigure.NatsAutoConfiguration;
 import io.github.codingox.nats.autoconfigure.NatsCodecAutoConfiguration;
 import io.github.codingox.nats.codec.NatsMessageCodec;
+import io.github.codingox.nats.exception.JetStreamException;
 import io.github.codingox.nats.exception.NatsConfigurationException;
 import io.nats.client.Connection;
 import io.nats.client.JetStream;
+import io.nats.client.JetStreamApiException;
 import io.nats.client.JetStreamManagement;
 import io.nats.client.JetStreamSubscription;
 import io.nats.client.Message;
@@ -147,6 +151,14 @@ class JetStreamIntegrationTest {
                     assertThat(decoded).isEqualTo(syncEvent);
                     assertThat(msg.getHeaders().getFirst("X-Trace")).isEqualTo("trace-1");
                     msg.ackSync(Duration.ofSeconds(2));
+
+                    // 真实 jnats 异步发布到无匹配 Stream 的 Subject：应抛 JetStreamException 且 cause 直接为 IOException 或 JetStreamApiException
+                    assertThatThrownBy(() -> template.publishAsync("it.unmatched.subject", "lost").join())
+                            .isInstanceOf(CompletionException.class)
+                            .hasCauseInstanceOf(JetStreamException.class)
+                            .cause()
+                            .satisfies(ex -> assertThat(ex.getCause())
+                                    .isInstanceOfAny(IOException.class, JetStreamApiException.class));
                 });
     }
 
@@ -212,7 +224,7 @@ class JetStreamIntegrationTest {
 
     @Test
     void consumerDriftAndSemanticIncompatibilityValidation(CapturedOutput output) {
-        // 默认非严格模式：显式参数漂移仅 WARN 并绑定服务端值；未显式声明不告警
+        // 默认非严格模式（独立 Stream/Consumer）：显式参数漂移仅 WARN 并绑定服务端值；未显式声明不告警
         contextRunner
                 .withPropertyValues(
                         "nats.servers=" + url(JS_CONTAINER),
@@ -224,26 +236,26 @@ class JetStreamIntegrationTest {
                     JetStreamResourceManager manager = context.getBean(JetStreamResourceManager.class);
 
                     jsm.addStream(StreamConfiguration.builder()
-                            .name("IT_ORDERS_DRIFT")
-                            .subjects("it.drift.>")
+                            .name("IT_ORDERS_DRIFT_WARN")
+                            .subjects("it.driftwarn.>")
                             .build());
 
-                    jsm.createConsumer("IT_ORDERS_DRIFT", ConsumerConfiguration.builder()
-                            .durable("drift-pull")
+                    jsm.createConsumer("IT_ORDERS_DRIFT_WARN", ConsumerConfiguration.builder()
+                            .durable("drift-warn-pull")
                             .ackPolicy(AckPolicy.Explicit)
-                            .filterSubject("it.drift.created")
+                            .filterSubject("it.driftwarn.created")
                             .ackWait(Duration.ofSeconds(15))
                             .maxDeliver(3)
                             .build());
 
                     // 未显式声明：无 WARN
                     manager.bind(new JetStreamResourceSpec(
-                            "l1", "it.drift.created", "IT_ORDERS_DRIFT", "drift-pull", null, null, null));
+                            "l1", "it.driftwarn.created", "IT_ORDERS_DRIFT_WARN", "drift-warn-pull", null, null, null));
                     assertThat(output.getOut()).doesNotContain("parameter drift");
 
                     // 显式参数漂移：WARN 并保留服务端值
                     JetStreamBinding drifted = manager.bind(new JetStreamResourceSpec(
-                            "l1", "it.drift.created", "IT_ORDERS_DRIFT", "drift-pull",
+                            "l1", "it.driftwarn.created", "IT_ORDERS_DRIFT_WARN", "drift-warn-pull",
                             Duration.ofSeconds(60), 9, null));
                     assertThat(drifted.consumerInfo().getConsumerConfiguration().getAckWait())
                             .isEqualTo(Duration.ofSeconds(15));
@@ -251,30 +263,30 @@ class JetStreamIntegrationTest {
                     assertThat(output.getOut()).contains("WARN").contains("ackWait").contains("maxDeliver");
 
                     // 语义不兼容：Push / AckPolicy.None / 不同 filterSubject 即使非严格模式也直接失败
-                    jsm.createConsumer("IT_ORDERS_DRIFT", ConsumerConfiguration.builder()
-                            .durable("drift-push")
+                    jsm.createConsumer("IT_ORDERS_DRIFT_WARN", ConsumerConfiguration.builder()
+                            .durable("drift-warn-push")
                             .deliverSubject("it.push.inbox")
                             .ackPolicy(AckPolicy.Explicit)
-                            .filterSubject("it.drift.created")
+                            .filterSubject("it.driftwarn.created")
                             .build());
-                    jsm.createConsumer("IT_ORDERS_DRIFT", ConsumerConfiguration.builder()
-                            .durable("drift-none-ack")
+                    jsm.createConsumer("IT_ORDERS_DRIFT_WARN", ConsumerConfiguration.builder()
+                            .durable("drift-warn-none-ack")
                             .ackPolicy(AckPolicy.None)
-                            .filterSubject("it.drift.created")
+                            .filterSubject("it.driftwarn.created")
                             .build());
 
                     assertThatThrownBy(() -> manager.bind(new JetStreamResourceSpec(
-                            "l2", "it.drift.created", "IT_ORDERS_DRIFT", "drift-push", null, null, null)))
+                            "l2", "it.driftwarn.created", "IT_ORDERS_DRIFT_WARN", "drift-warn-push", null, null, null)))
                             .isInstanceOf(NatsConfigurationException.class);
                     assertThatThrownBy(() -> manager.bind(new JetStreamResourceSpec(
-                            "l3", "it.drift.created", "IT_ORDERS_DRIFT", "drift-none-ack", null, null, null)))
+                            "l3", "it.driftwarn.created", "IT_ORDERS_DRIFT_WARN", "drift-warn-none-ack", null, null, null)))
                             .isInstanceOf(NatsConfigurationException.class);
                     assertThatThrownBy(() -> manager.bind(new JetStreamResourceSpec(
-                            "l4", "it.drift.other", "IT_ORDERS_DRIFT", "drift-pull", null, null, null)))
+                            "l4", "it.driftwarn.other", "IT_ORDERS_DRIFT_WARN", "drift-warn-pull", null, null, null)))
                             .isInstanceOf(NatsConfigurationException.class);
                 });
 
-        // 严格模式：显式参数漂移直接抛 NatsConfigurationException
+        // 严格模式（独立 Stream/Consumer，避免依赖上一个上下文状态）：显式参数漂移直接抛 NatsConfigurationException
         contextRunner
                 .withPropertyValues(
                         "nats.servers=" + url(JS_CONTAINER),
@@ -282,11 +294,54 @@ class JetStreamIntegrationTest {
                         "nats.jetstream.strict-validation=true")
                 .run(context -> {
                     assertThat(context).hasNotFailed();
+                    JetStreamManagement jsm = context.getBean(JetStreamManagement.class);
                     JetStreamResourceManager manager = context.getBean(JetStreamResourceManager.class);
+
+                    jsm.addStream(StreamConfiguration.builder()
+                            .name("IT_ORDERS_DRIFT_STRICT")
+                            .subjects("it.driftstrict.>")
+                            .build());
+                    jsm.createConsumer("IT_ORDERS_DRIFT_STRICT", ConsumerConfiguration.builder()
+                            .durable("drift-strict-pull")
+                            .ackPolicy(AckPolicy.Explicit)
+                            .filterSubject("it.driftstrict.created")
+                            .ackWait(Duration.ofSeconds(15))
+                            .maxDeliver(3)
+                            .build());
+
                     assertThatThrownBy(() -> manager.bind(new JetStreamResourceSpec(
-                            "l1", "it.drift.created", "IT_ORDERS_DRIFT", "drift-pull",
+                            "l1", "it.driftstrict.created", "IT_ORDERS_DRIFT_STRICT", "drift-strict-pull",
                             Duration.ofSeconds(60), 9, null)))
                             .isInstanceOf(NatsConfigurationException.class);
+                });
+    }
+
+    @Test
+    void createIfAbsentStreamWithStaticMappingCreatesAndBindsSuccessfully() {
+        contextRunner
+                .withPropertyValues(
+                        "nats.servers=" + url(JS_CONTAINER),
+                        "spring.application.name=js-static-create-it",
+                        "nats.jetstream.stream-provisioning=CREATE_IF_ABSENT",
+                        "nats.jetstream.consumer-provisioning=CREATE_IF_ABSENT",
+                        "nats.jetstream.streams[0].name=IT_STATIC_CREATED",
+                        "nats.jetstream.streams[0].subjects[0]=it.static.>",
+                        "nats.jetstream.streams[0].subjects[1]=it.staticaudit.*")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    JetStreamResourceManager manager = context.getBean(JetStreamResourceManager.class);
+                    JetStreamManagement jsm = context.getBean(JetStreamManagement.class);
+
+                    JetStreamBinding binding = manager.bind(new JetStreamResourceSpec(
+                            "staticListener", "it.static.created", null,
+                            "it-static-durable", null, null, null));
+
+                    assertThat(binding.stream()).isEqualTo("IT_STATIC_CREATED");
+                    assertThat(binding.streamCreated()).isTrue();
+                    assertThat(binding.consumerCreated()).isTrue();
+                    StreamInfo serverInfo = jsm.getStreamInfo("IT_STATIC_CREATED");
+                    assertThat(serverInfo.getConfiguration().getSubjects())
+                            .containsExactlyInAnyOrder("it.static.>", "it.staticaudit.*");
                 });
     }
 

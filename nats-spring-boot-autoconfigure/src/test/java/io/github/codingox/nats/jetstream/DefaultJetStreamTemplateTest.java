@@ -317,6 +317,61 @@ class DefaultJetStreamTemplateTest {
     }
 
     @Test
+    void publishAsyncUnwrapsExactRuntimeExceptionWrappingIoOrApiException() {
+        byte[] data = "p".getBytes(StandardCharsets.UTF_8);
+        IOException ioEx = new IOException("socket reset");
+        JetStreamApiException apiEx = mock(JetStreamApiException.class);
+        IllegalStateException otherRuntime = new IllegalStateException("business wrapper", ioEx);
+        // 提前构造避免 Mockito stubbing 期间调用 mock.toString() 触发 UnfinishedStubbingException
+        CompletableFuture<PublishAck> wrappedIo = CompletableFuture.failedFuture(new RuntimeException(ioEx));
+        CompletableFuture<PublishAck> wrappedApi = CompletableFuture.failedFuture(new RuntimeException(apiEx));
+        CompletableFuture<PublishAck> wrappedSub = CompletableFuture.failedFuture(otherRuntime);
+        when(codec.encode("p")).thenReturn(data);
+        when(jetStream.publishAsync(eq("order.wrap.io"), isNull(), eq(data), any(PublishOptions.class)))
+                .thenReturn(wrappedIo);
+        when(jetStream.publishAsync(eq("order.wrap.api"), isNull(), eq(data), any(PublishOptions.class)))
+                .thenReturn(wrappedApi);
+        when(jetStream.publishAsync(eq("order.wrap.sub"), isNull(), eq(data), any(PublishOptions.class)))
+                .thenReturn(wrappedSub);
+
+        assertThatThrownBy(() -> template.publishAsync("order.wrap.io", "p").join())
+                .isInstanceOf(CompletionException.class)
+                .hasCauseInstanceOf(JetStreamException.class)
+                .cause()
+                .extracting(Throwable::getCause)
+                .isSameAs(ioEx);
+        assertThatThrownBy(() -> template.publishAsync("order.wrap.api", "p").join())
+                .isInstanceOf(CompletionException.class)
+                .hasCauseInstanceOf(JetStreamException.class)
+                .cause()
+                .extracting(Throwable::getCause)
+                .isSameAs(apiEx);
+        // RuntimeException 子类不应被剥离，保留原异常作为 JetStreamException.cause
+        assertThatThrownBy(() -> template.publishAsync("order.wrap.sub", "p").join())
+                .isInstanceOf(CompletionException.class)
+                .hasCauseInstanceOf(JetStreamException.class)
+                .cause()
+                .extracting(Throwable::getCause)
+                .isSameAs(otherRuntime);
+    }
+
+    @Test
+    void publishIgnoresEmptyMessageIdHeaderListWithoutFalseConflict() throws Exception {
+        byte[] data = "p".getBytes(StandardCharsets.UTF_8);
+        PublishAck ack = mock(PublishAck.class);
+        // 模拟存在 Nats-Msg-Id key 但值为空列表 [] 的 Headers（会被 copyHeaders 丢弃，不应误报冲突）
+        Headers emptyMsgId = mock(Headers.class);
+        when(emptyMsgId.containsKeyIgnoreCase(NatsJetStreamConstants.MSG_ID_HDR)).thenReturn(true);
+        when(emptyMsgId.getIgnoreCase(NatsJetStreamConstants.MSG_ID_HDR)).thenReturn(List.of());
+        PublishOptions options = PublishOptions.builder().messageId("real-id").build();
+        when(codec.encode("p")).thenReturn(data);
+        when(jetStream.publish(eq("order.created"), any(Headers.class), eq(data), eq(options)))
+                .thenReturn(ack);
+
+        assertThat(template.publish("order.created", "p", emptyMsgId, options)).isSameAs(ack);
+    }
+
+    @Test
     void publishAsyncHandlesHugeDurationWithoutOverflow() {
         byte[] data = "p".getBytes(StandardCharsets.UTF_8);
         PublishAck ack = mock(PublishAck.class);

@@ -65,6 +65,13 @@ class JetStreamResourceManagerTest {
                 .isInstanceOf(NatsConfigurationException.class);
         assertThatThrownBy(() -> manager.bind(new JetStreamResourceSpec("l1", "order.created", "S", "d", null, -2, null)))
                 .isInstanceOf(NatsConfigurationException.class);
+        assertThatThrownBy(() -> manager.bind(new JetStreamResourceSpec("l1", "order.created", "S", "bad.durable", null, null, null)))
+                .isInstanceOf(NatsConfigurationException.class)
+                .hasMessageContaining("explicitDurable");
+        assertThatThrownBy(() -> manager.bind(new JetStreamResourceSpec("l1", "order.created", "S", "bad*durable", null, null, null)))
+                .isInstanceOf(NatsConfigurationException.class);
+        assertThatThrownBy(() -> manager.bind(new JetStreamResourceSpec("l1", "order.created", "S", "bad durable", null, null, null)))
+                .isInstanceOf(NatsConfigurationException.class);
         verifyNoInteractions(jsm, resolver);
     }
 
@@ -517,6 +524,154 @@ class JetStreamResourceManagerTest {
                 .hasCauseInstanceOf(IOException.class);
     }
 
+    @Test
+    void mirrorStreamSkipsStaticMappingSubjectsDriftInBothDefaultAndStrictModes(CapturedOutput output) throws Exception {
+        NatsProperties.JetStream props = new NatsProperties.JetStream();
+        props.setConsumerProvisioning(ProvisioningMode.BIND_ONLY);
+        props.setStreams(List.of(mapping("MIRROR_ORDERS", List.of("order.>"))));
+
+        StreamConfiguration mirrorCfg = StreamConfiguration.builder()
+                .name("MIRROR_ORDERS")
+                .mirror(Mirror.builder().name("SRC_ORDERS").build())
+                .build();
+        StreamInfo mirrorInfo = mock(StreamInfo.class);
+        when(mirrorInfo.getConfiguration()).thenReturn(mirrorCfg);
+        ConsumerInfo existingConsumer = consumerInfo(
+                validPullConsumer("d1", "order.created", Duration.ofSeconds(30), 5, DeliverPolicy.All));
+
+        when(resolver.resolveStream("MIRROR_ORDERS", "order.created")).thenReturn("MIRROR_ORDERS");
+        when(jsm.getStreamInfo("MIRROR_ORDERS")).thenReturn(mirrorInfo);
+        when(jsm.getConsumerInfo("MIRROR_ORDERS", "d1")).thenReturn(existingConsumer);
+
+        // 默认模式：不打印 WARN
+        manager(props, List.of())
+                .bind(new JetStreamResourceSpec("l1", "order.created", "MIRROR_ORDERS", "d1", null, null, null));
+        assertThat(output.getOut()).doesNotContain("WARN");
+
+        // 严格模式：不抛异常
+        props.setStrictValidation(true);
+        JetStreamBinding binding = manager(props, List.of())
+                .bind(new JetStreamResourceSpec("l1", "order.created", "MIRROR_ORDERS", "d1", null, null, null));
+        assertThat(binding.stream()).isEqualTo("MIRROR_ORDERS");
+    }
+
+    @Test
+    void mirrorStreamRejectsConsumerWithoutFilterSubject() throws Exception {
+        NatsProperties.JetStream props = new NatsProperties.JetStream();
+        props.setConsumerProvisioning(ProvisioningMode.BIND_ONLY);
+
+        StreamConfiguration mirrorCfg = StreamConfiguration.builder()
+                .name("MIRROR_ORDERS")
+                .mirror(Mirror.builder().name("SRC_ORDERS").build())
+                .build();
+        StreamInfo mirrorInfo = mock(StreamInfo.class);
+        when(mirrorInfo.getConfiguration()).thenReturn(mirrorCfg);
+        ConsumerInfo noFilter = consumerInfo(ConsumerConfiguration.builder()
+                .durable("d1")
+                .ackPolicy(AckPolicy.Explicit)
+                .build());
+
+        when(resolver.resolveStream("MIRROR_ORDERS", "order.created")).thenReturn("MIRROR_ORDERS");
+        when(jsm.getStreamInfo("MIRROR_ORDERS")).thenReturn(mirrorInfo);
+        when(jsm.getConsumerInfo("MIRROR_ORDERS", "d1")).thenReturn(noFilter);
+
+        assertThatThrownBy(() -> manager(props, List.of())
+                .bind(new JetStreamResourceSpec("l1", "order.created", "MIRROR_ORDERS", "d1", null, null, null)))
+                .isInstanceOf(NatsConfigurationException.class)
+                .hasMessageContaining("Mirror")
+                .hasMessageContaining("filterSubject");
+    }
+
+    @Test
+    void getConsumerInfo404WithStreamNotFoundCodeIsNotSwallowed() throws Exception {
+        NatsProperties.JetStream props = new NatsProperties.JetStream();
+        StreamInfo existingStream = streamInfo("ORDERS", List.of("order.>"));
+        JetStreamApiException streamNotFound = apiException(404, 10059);
+
+        when(resolver.resolveStream("ORDERS", "order.created")).thenReturn("ORDERS");
+        when(jsm.getStreamInfo("ORDERS")).thenReturn(existingStream);
+        when(jsm.getConsumerInfo("ORDERS", "d1")).thenThrow(streamNotFound);
+
+        assertThatThrownBy(() -> manager(props, List.of())
+                .bind(new JetStreamResourceSpec("l1", "order.created", "ORDERS", "d1", null, null, null)))
+                .isInstanceOf(JetStreamException.class)
+                .hasCauseInstanceOf(JetStreamApiException.class);
+        verify(jsm, never()).createConsumer(any(), any());
+    }
+
+    @Test
+    void consumerCreateRaceConflict10148RetriesAndExplicitErrorCodePreventsTextMisclassification() throws Exception {
+        NatsProperties.JetStream props = new NatsProperties.JetStream();
+        StreamInfo existingStream = streamInfo("ORDERS", List.of("order.>"));
+        ConsumerInfo existing = consumerInfo(
+                validPullConsumer("d1", "order.created", Duration.ofSeconds(30), 5, DeliverPolicy.All));
+        JetStreamApiException consumerNotFound = apiException(404, 10014);
+        JetStreamApiException err10148 = apiException(400, 10148);
+
+        when(resolver.resolveStream("ORDERS", "order.created")).thenReturn("ORDERS");
+        when(jsm.getStreamInfo("ORDERS")).thenReturn(existingStream);
+        when(jsm.getConsumerInfo("ORDERS", "d1")).thenThrow(consumerNotFound).thenReturn(existing);
+        when(jsm.createConsumer(eq("ORDERS"), any())).thenThrow(err10148);
+
+        JetStreamBinding binding = manager(props, List.of())
+                .bind(new JetStreamResourceSpec("l1", "order.created", "ORDERS", "d1", null, null, null));
+        assertThat(binding.consumerCreated()).isFalse();
+
+        // 明确 apiErrorCode > 0 且非 10013/10148 时，即使文案包含 already exists 也不误判竞态
+        JetStreamApiException otherConsumerErr = apiExceptionWithDesc(400, 10099, "consumer already exists hint");
+        JetStreamApiException notFoundAgain = apiException(404, 10014);
+        when(jsm.getConsumerInfo("ORDERS", "d2")).thenThrow(notFoundAgain);
+        when(jsm.createConsumer(eq("ORDERS"), any())).thenThrow(otherConsumerErr);
+        assertThatThrownBy(() -> manager(props, List.of())
+                .bind(new JetStreamResourceSpec("l2", "order.created", "ORDERS", "d2", null, null, null)))
+                .isInstanceOf(JetStreamException.class)
+                .hasCauseInstanceOf(JetStreamApiException.class);
+
+        // 明确 apiErrorCode > 0 且非 10058 时，即使 addStream 文案包含 already in use 也不误判竞态
+        props.setStreamProvisioning(ProvisioningMode.CREATE_IF_ABSENT);
+        JetStreamApiException streamNotFound = apiException(404, 10059);
+        JetStreamApiException otherStreamErr = apiExceptionWithDesc(400, 10099, "subjects already in use by another stream");
+        when(resolver.resolveStream("S2", "s2.event")).thenReturn("S2");
+        when(jsm.getStreamInfo("S2")).thenThrow(streamNotFound);
+        when(jsm.addStream(any())).thenThrow(otherStreamErr);
+        assertThatThrownBy(() -> manager(props, List.of())
+                .bind(new JetStreamResourceSpec("l3", "s2.event", "S2", "d3", null, null, null)))
+                .isInstanceOf(JetStreamException.class)
+                .hasCauseInstanceOf(JetStreamApiException.class);
+    }
+
+    @Test
+    void staticMappingsSnapshotIsIsolatedFromLaterMutation() throws Exception {
+        NatsProperties.JetStream props = new NatsProperties.JetStream();
+        props.setStreamProvisioning(ProvisioningMode.CREATE_IF_ABSENT);
+        props.setConsumerProvisioning(ProvisioningMode.BIND_ONLY);
+        List<String> mutableSubjects = new ArrayList<>(List.of("order.>"));
+        List<NatsProperties.StreamMapping> mutableMappings = new ArrayList<>(List.of(mapping("ORDERS", mutableSubjects)));
+        props.setStreams(mutableMappings);
+
+        JetStreamResourceManager mgr = manager(props, List.of());
+
+        // 构造完成后修改外部可变集合，不应影响 manager 内部快照
+        mutableSubjects.add("tampered.>");
+        mutableMappings.clear();
+
+        JetStreamApiException notFound = apiException(404, 10059);
+        ConsumerInfo existingConsumer = consumerInfo(
+                validPullConsumer("d1", "order.created", Duration.ofSeconds(30), 5, DeliverPolicy.All));
+        when(resolver.resolveStream("ORDERS", "order.created")).thenReturn("ORDERS");
+        when(jsm.getStreamInfo("ORDERS")).thenThrow(notFound);
+        when(jsm.addStream(any())).thenAnswer(inv -> {
+            StreamConfiguration cfg = inv.getArgument(0);
+            return streamInfo(cfg.getName(), cfg.getSubjects());
+        });
+        when(jsm.getConsumerInfo("ORDERS", "d1")).thenReturn(existingConsumer);
+
+        mgr.bind(new JetStreamResourceSpec("l1", "order.created", "ORDERS", "d1", null, null, null));
+        ArgumentCaptor<StreamConfiguration> cap = ArgumentCaptor.forClass(StreamConfiguration.class);
+        verify(jsm).addStream(cap.capture());
+        assertThat(cap.getValue().getSubjects()).containsExactly("order.>");
+    }
+
     private JetStreamResourceManager manager(NatsProperties.JetStream props,
                                              List<JetStreamConsumerCustomizer> customizers) {
         return new JetStreamResourceManager(jsm, props, env, resolver, customizers);
@@ -554,10 +709,14 @@ class JetStreamResourceManagerTest {
     }
 
     private static JetStreamApiException apiException(int errorCode, int apiErrorCode) {
+        return apiExceptionWithDesc(errorCode, apiErrorCode, "api error " + apiErrorCode);
+    }
+
+    private static JetStreamApiException apiExceptionWithDesc(int errorCode, int apiErrorCode, String desc) {
         JetStreamApiException ex = mock(JetStreamApiException.class);
         when(ex.getErrorCode()).thenReturn(errorCode);
         when(ex.getApiErrorCode()).thenReturn(apiErrorCode);
-        when(ex.getErrorDescription()).thenReturn("api error " + apiErrorCode);
+        when(ex.getErrorDescription()).thenReturn(desc);
         return ex;
     }
 

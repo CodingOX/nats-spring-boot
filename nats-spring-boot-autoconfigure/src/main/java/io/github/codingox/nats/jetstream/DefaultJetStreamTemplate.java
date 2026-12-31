@@ -6,6 +6,10 @@ package io.github.codingox.nats.jetstream;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -110,7 +114,8 @@ public class DefaultJetStreamTemplate implements JetStreamTemplate {
             }
             Throwable cause = unwrap(throwable);
             if (cause instanceof TimeoutException) {
-                // 超时后尝试取消底层 rawFuture 以清理挂起的 inbox 回调
+                // 仅能取消 jnats 返回的外层 thenCompose 阶段，不会反向传播到源头 NatsRequestCompletableFuture
+                // （底层挂起 inbox 由连接默认清理窗口或迟到回包回收）
                 rawFuture.cancel(false);
                 result.completeExceptionally(new JetStreamException(
                         "JetStream async publish timed out after " + timeout
@@ -138,13 +143,15 @@ public class DefaultJetStreamTemplate implements JetStreamTemplate {
     private PreparedPublish prepare(String subject, @Nullable Object payload,
                                     @Nullable Headers headers, @Nullable PublishOptions options) {
         NatsSubjectMatcher.validateSubject(subject, false);
-        // 禁止同时通过 Headers 与 PublishOptions 指定消息去重 ID（忽略大小写，即使值相同也视为冲突）
-        if (options != null && StringUtils.hasText(options.getMessageId())
-                && headers != null && headers.containsKeyIgnoreCase(NatsJetStreamConstants.MSG_ID_HDR)) {
-            throw new IllegalArgumentException(
-                    "Conflicting message ID: cannot specify both header '"
-                            + NatsJetStreamConstants.MSG_ID_HDR
-                            + "' and PublishOptions.messageId");
+        // 禁止同时通过 Headers 与 PublishOptions 指定消息去重 ID（忽略大小写，空列表会被 copyHeaders 丢弃故不误报）
+        if (options != null && StringUtils.hasText(options.getMessageId()) && headers != null) {
+            List<String> msgIdValues = headers.getIgnoreCase(NatsJetStreamConstants.MSG_ID_HDR);
+            if (msgIdValues != null && !msgIdValues.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "Conflicting message ID: cannot specify both header '"
+                                + NatsJetStreamConstants.MSG_ID_HDR
+                                + "' and PublishOptions.messageId");
+            }
         }
         // 显式传入 PublishOptions 时原样透传，仅在 null 时注入全局默认发布超时
         PublishOptions effectiveOptions = (options != null)
@@ -188,9 +195,24 @@ public class DefaultJetStreamTemplate implements JetStreamTemplate {
 
     private static Throwable unwrap(Throwable throwable) {
         Throwable current = throwable;
-        while ((current instanceof CompletionException || current instanceof ExecutionException)
-                && current.getCause() != null) {
-            current = current.getCause();
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        int depth = 0;
+        while (current != null && visited.add(current) && depth++ < 32) {
+            Throwable cause = current.getCause();
+            if (cause == null) {
+                break;
+            }
+            if (current instanceof CompletionException || current instanceof ExecutionException) {
+                current = cause;
+                continue;
+            }
+            // jnats publishAsync 会将 IOException / JetStreamApiException 包在精确 RuntimeException 中，此处剥离以暴露真实根因
+            if (current.getClass() == RuntimeException.class
+                    && (cause instanceof IOException || cause instanceof JetStreamApiException)) {
+                current = cause;
+                continue;
+            }
+            break;
         }
         return current;
     }
