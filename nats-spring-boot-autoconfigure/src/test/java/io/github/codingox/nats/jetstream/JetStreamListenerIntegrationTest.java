@@ -261,15 +261,21 @@ class JetStreamListenerIntegrationTest {
                     JetStreamTemplate template = context.getBean(JetStreamTemplate.class);
                     JetStreamManagement jsm = context.getBean(JetStreamManagement.class);
 
-                    // 1) 普通 ackWait=1s，任务执行 1.2s（小于 maxDuration=1.5s），依赖 inProgress() 保持 deliveredCount=1
+                    // 1) 普通 ackWait=1s，任务执行 1.2s（小于 maxDuration=1.5s），依赖 inProgress() 保持 deliveredCount=1 且无重投
                     template.publish("it.renew.normal", new OrderPayload("keep-alive", 1));
                     assertThat(bean.normalDone.await(6, TimeUnit.SECONDS)).isTrue();
                     assertThat(bean.normalDeliveredCount.get()).isEqualTo(1L);
+                    awaitCondition(4000, () -> jsm.getConsumerInfo("IT_RENEW_NORMAL", "d_renew_normal")
+                            .getNumAckPending() == 0);
+                    assertThat(bean.normalInvocations.get()).isEqualTo(1);
 
-                    // 2) BackOff 列表（首次 1.2s, ackWait=1s），任务执行 1.35s（小于 maxDuration=1.5s），验证真实 NATS 2.12 续期
+                    // 2) BackOff 列表（首次 1.2s, ackWait=1s），任务执行 1.35s（小于 maxDuration=1.5s），验证真实 NATS 2.12 续期且无重投
                     template.publish("it.renew.backoff", new OrderPayload("backoff-keep-alive", 2));
                     assertThat(bean.backoffDone.await(6, TimeUnit.SECONDS)).isTrue();
                     assertThat(bean.backoffDeliveredCount.get()).isEqualTo(1L);
+                    awaitCondition(4000, () -> jsm.getConsumerInfo("IT_RENEW_BACKOFF", "d_renew_backoff")
+                            .getNumAckPending() == 0);
+                    assertThat(bean.backoffInvocations.get()).isEqualTo(1);
 
                     // 3) 超出 maxDuration=1.5s：首次投递撤销确认资格且迟到完成不 ACK；第 2 次投递快速成功并 ACK
                     template.publish("it.renew.expire", new OrderPayload("exceed-max", 3));
@@ -278,12 +284,36 @@ class JetStreamListenerIntegrationTest {
                     awaitCondition(4000, () -> jsm.getConsumerInfo("IT_RENEW_EXPIRE", "d_renew_expire")
                             .getNumAckPending() == 0);
                 });
+
+        // 4) 本地缓冲续期：concurrency=1, prefetch=2, ackWait=1s，第 1 条执行 1.2s 期间第 2 条滞留 pendingQueue，依赖入队续期保持不重投
+        BufferedRenewBean bufferedBean = new BufferedRenewBean();
+        contextRunner
+                .withPropertyValues(
+                        "nats.servers=" + jsUrl(),
+                        "spring.application.name=it-js-renew-buffered",
+                        "nats.jetstream.stream-provisioning=create_if_absent",
+                        "nats.jetstream.consumer.auto-in-progress.enabled=true",
+                        "nats.jetstream.consumer.auto-in-progress.max-duration=5s")
+                .withBean("bufferedRenewBean", BufferedRenewBean.class, () -> bufferedBean)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    JetStreamTemplate template = context.getBean(JetStreamTemplate.class);
+                    JetStreamManagement jsm = context.getBean(JetStreamManagement.class);
+
+                    template.publish("it.renew.buffered", new OrderPayload("b1", 1));
+                    template.publish("it.renew.buffered", new OrderPayload("b2", 2));
+                    assertThat(bufferedBean.allDone.await(8, TimeUnit.SECONDS)).isTrue();
+                    awaitCondition(4000, () -> jsm.getConsumerInfo("IT_RENEW_BUFFERED", "d_renew_buffered")
+                            .getNumAckPending() == 0);
+                    assertThat(bufferedBean.deliveredCounts).containsExactly(1L, 1L);
+                    assertThat(bufferedBean.invocations.get()).isEqualTo(2);
+                });
     }
 
     @Test
     void gracefulShutdownFinishesInFlightNaksNonLastRunsLastOrDropsOnExpiryAndRevokesExpiredInFlight(
             CapturedOutput output) throws Exception {
-        // 场景 A：宽限期内在途完成 + 非最后缓冲立即 NAK（被另一消费者秒级接管）+ 最后缓冲在宽限期内完成
+        // 场景 A：宽限期内在途完成 + 非最后缓冲立即 NAK（被另一消费者秒级接管）
         ShutdownGraceBean graceBean = new ShutdownGraceBean();
         contextRunner
                 .withPropertyValues(
@@ -299,7 +329,7 @@ class JetStreamListenerIntegrationTest {
                     JetStreamManagement jsm = context.getBean(JetStreamManagement.class);
                     NatsListenerEndpointRegistry registry = context.getBean(NatsListenerEndpointRegistry.class);
 
-                    // 发布 3 条：第 1 条在途，第 2 条剩余投递非最后（maxDeliver=2，预先投递一次使第 3 条成为最后投递）
+                    // 发布 2 条：第 1 条在途，第 2 条剩余投递非最后（maxDeliver=2，停机时应立即主动 NAK）
                     template.publish("it.sd.grace", new OrderPayload("in-flight", 1));
                     template.publish("it.sd.grace", new OrderPayload("buffered-retryable", 2));
                     assertThat(graceBean.firstStarted.await(5, TimeUnit.SECONDS)).isTrue();
@@ -322,6 +352,47 @@ class JetStreamListenerIntegrationTest {
                     graceBean.firstGate.complete(null);
                     stopFuture.get(5, TimeUnit.SECONDS);
                     assertThat(graceBean.firstFinished).isTrue();
+                    awaitCondition(4000, () -> jsm.getConsumerInfo("IT_SD_GRACE", "d_sd_grace")
+                            .getNumAckPending() == 0);
+                });
+
+        // 场景 A2：宽限期内缓冲的最后一次投递消息（maxDeliver=1）严禁主动 NAK，须在宽限期内完成并 ACK
+        ShutdownLastGraceBean lastGraceBean = new ShutdownLastGraceBean();
+        contextRunner
+                .withPropertyValues(
+                        "nats.servers=" + jsUrl(),
+                        "spring.application.name=it-js-shutdown-a2",
+                        "nats.jetstream.stream-provisioning=create_if_absent",
+                        "nats.shutdown.listener-stop-timeout=4s")
+                .withBean("shutdownLastGraceBean", ShutdownLastGraceBean.class, () -> lastGraceBean)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    JetStreamTemplate template = context.getBean(JetStreamTemplate.class);
+                    JetStream js = context.getBean(JetStream.class);
+                    JetStreamManagement jsm = context.getBean(JetStreamManagement.class);
+                    NatsListenerEndpointRegistry registry = context.getBean(NatsListenerEndpointRegistry.class);
+
+                    template.publish("it.sd.lastgrace", new OrderPayload("in-flight", 1));
+                    template.publish("it.sd.lastgrace", new OrderPayload("buffered-last", 2));
+                    assertThat(lastGraceBean.firstStarted.await(5, TimeUnit.SECONDS)).isTrue();
+                    awaitCondition(4000, () -> jsm.getConsumerInfo("IT_SD_LASTGRACE", "d_sd_lastgrace")
+                            .getNumAckPending() >= 2);
+
+                    CompletableFuture<Void> stopFuture = CompletableFuture.runAsync(registry::stopAll);
+
+                    // 最后一次投递不得被主动 NAK，外部消费者短时间探针应取不到消息
+                    ConsumerContext probeCtx = js.getConsumerContext("IT_SD_LASTGRACE", "d_sd_lastgrace");
+                    try (FetchConsumer fetch = probeCtx.fetch(
+                            FetchConsumeOptions.builder().maxMessages(1).expiresIn(1000).build())) {
+                        assertThat(fetch.nextMessage()).isNull();
+                    }
+
+                    lastGraceBean.firstGate.complete(null);
+                    stopFuture.get(5, TimeUnit.SECONDS);
+                    assertThat(lastGraceBean.firstFinished).isTrue();
+                    assertThat(lastGraceBean.lastFinished).isTrue();
+                    awaitCondition(4000, () -> jsm.getConsumerInfo("IT_SD_LASTGRACE", "d_sd_lastgrace")
+                            .getNumAckPending() == 0);
                 });
 
         // 场景 B：宽限期耗尽 -> 未启动最后投递放弃且不 ACK/NAK（打印结构化 ERROR），在途超时撤销不 ACK
@@ -565,9 +636,11 @@ class JetStreamListenerIntegrationTest {
     static class RenewBean {
         final CountDownLatch normalDone = new CountDownLatch(1);
         final AtomicLong normalDeliveredCount = new AtomicLong();
+        final AtomicInteger normalInvocations = new AtomicInteger();
 
         final CountDownLatch backoffDone = new CountDownLatch(1);
         final AtomicLong backoffDeliveredCount = new AtomicLong();
+        final AtomicInteger backoffInvocations = new AtomicInteger();
 
         final CountDownLatch expireSecondDone = new CountDownLatch(1);
         final List<Long> expireDeliveredCounts = new CopyOnWriteArrayList<>();
@@ -579,6 +652,7 @@ class JetStreamListenerIntegrationTest {
                 ackWait = "1s",
                 maxDeliver = "3")
         public void onNormal(OrderPayload payload, NatsJetStreamMetaData meta) throws InterruptedException {
+            normalInvocations.incrementAndGet();
             normalDeliveredCount.set(meta.deliveredCount());
             Thread.sleep(1200);
             normalDone.countDown();
@@ -589,6 +663,7 @@ class JetStreamListenerIntegrationTest {
                 stream = "IT_RENEW_BACKOFF",
                 durable = "d_renew_backoff")
         public void onBackoff(OrderPayload payload, NatsJetStreamMetaData meta) throws InterruptedException {
+            backoffInvocations.incrementAndGet();
             backoffDeliveredCount.set(meta.deliveredCount());
             Thread.sleep(1350);
             backoffDone.countDown();
@@ -618,6 +693,29 @@ class JetStreamListenerIntegrationTest {
         }
     }
 
+    static class BufferedRenewBean {
+        final CountDownLatch allDone = new CountDownLatch(2);
+        final List<Long> deliveredCounts = new CopyOnWriteArrayList<>();
+        final AtomicInteger invocations = new AtomicInteger();
+
+        @JetStreamListener(
+                subject = "it.renew.buffered",
+                stream = "IT_RENEW_BUFFERED",
+                durable = "d_renew_buffered",
+                concurrency = "1",
+                prefetch = "2",
+                ackWait = "1s",
+                maxDeliver = "3")
+        public void onBuffered(OrderPayload payload, NatsJetStreamMetaData meta) throws InterruptedException {
+            invocations.incrementAndGet();
+            deliveredCounts.add(meta.deliveredCount());
+            if ("b1".equals(payload.orderId())) {
+                Thread.sleep(1200);
+            }
+            allDone.countDown();
+        }
+    }
+
     static class ShutdownGraceBean {
         final CountDownLatch firstStarted = new CountDownLatch(1);
         final CompletableFuture<Void> firstGate = new CompletableFuture<>();
@@ -636,6 +734,30 @@ class JetStreamListenerIntegrationTest {
                 firstStarted.countDown();
                 return firstGate.thenRun(() -> firstFinished.set(true));
             }
+            return CompletableFuture.completedFuture(null);
+        }
+    }
+
+    static class ShutdownLastGraceBean {
+        final CountDownLatch firstStarted = new CountDownLatch(1);
+        final CompletableFuture<Void> firstGate = new CompletableFuture<>();
+        final AtomicBoolean firstFinished = new AtomicBoolean(false);
+        final AtomicBoolean lastFinished = new AtomicBoolean(false);
+
+        @JetStreamListener(
+                subject = "it.sd.lastgrace",
+                stream = "IT_SD_LASTGRACE",
+                durable = "d_sd_lastgrace",
+                concurrency = "1",
+                prefetch = "2",
+                ackWait = "30s",
+                maxDeliver = "1")
+        public CompletableFuture<Void> onLastGrace(OrderPayload payload) {
+            if ("in-flight".equals(payload.orderId())) {
+                firstStarted.countDown();
+                return firstGate.thenRun(() -> firstFinished.set(true));
+            }
+            lastFinished.set(true);
             return CompletableFuture.completedFuture(null);
         }
     }

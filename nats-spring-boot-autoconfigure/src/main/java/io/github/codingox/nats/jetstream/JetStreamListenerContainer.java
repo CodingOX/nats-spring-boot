@@ -84,6 +84,15 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         REVOKED
     }
 
+    /**
+     * 单条消息在 {@link PullCreditLedger} 中所处的额度阶段，由 {@code Session.queueLock} 严格保护。
+     */
+    private enum CreditPhase {
+        BUFFERED,
+        IN_FLIGHT,
+        RELEASED
+    }
+
     private final String id;
     private final JetStreamResourceSpec spec;
     private final JetStreamBinding initialBinding;
@@ -286,17 +295,18 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
     }
 
     private void shutdownSession(Session session, long deadlineNanos) {
-        List<Message> bufferedToNak = new ArrayList<>();
+        List<TrackedDelivery> bufferedToNak = new ArrayList<>();
         // 在同一把锁内关闭接收并分流本地缓冲消息，消除与入队/派发的竞态
         session.queueLock.lock();
         try {
             session.accepting = false;
-            Message buffered;
+            TrackedDelivery buffered;
             while ((buffered = session.pendingQueue.poll()) != null) {
-                if (isLastDelivery(session, buffered)) {
-                    // 最后一次投递严禁主动 nak()，转入宽限期队列优先执行
+                if (isLastDelivery(session, buffered.message())) {
+                    // 最后一次投递严禁主动 nak()，保留其既有续期定时器转入宽限期队列优先执行
                     session.shutdownLastDeliveryQueue.add(buffered);
                 } else {
+                    buffered.setCreditPhase(CreditPhase.RELEASED);
                     bufferedToNak.add(buffered);
                 }
             }
@@ -319,8 +329,9 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             pullThread.interrupt();
         }
 
-        for (Message msg : bufferedToNak) {
-            nakSafely(session, msg, "graceful-shutdown");
+        for (TrackedDelivery delivery : bufferedToNak) {
+            delivery.cancelBufferedOnDrop();
+            nakSafely(session, delivery.message(), "graceful-shutdown");
             session.ledger.onBufferedMessageDiscarded();
         }
 
@@ -347,28 +358,33 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             awaitSessionDrain(session, deadlineNanos);
         }
 
-        List<Message> droppedLastDeliveries = new ArrayList<>();
+        List<TrackedDelivery> droppedLastDeliveries = new ArrayList<>();
+        List<TrackedDelivery> expiredInFlight;
         session.queueLock.lock();
         try {
+            // 在同一临界区内置 graceExpired 并快照 activeDeliveries，杜绝快照后新派发漏撤销
             session.graceExpired = true;
-            Message unstarted;
+            TrackedDelivery unstarted;
             while ((unstarted = session.shutdownLastDeliveryQueue.poll()) != null) {
+                unstarted.setCreditPhase(CreditPhase.RELEASED);
                 droppedLastDeliveries.add(unstarted);
             }
+            expiredInFlight = new ArrayList<>(session.activeDeliveries);
         } finally {
             session.queueLock.unlock();
         }
 
-        for (Message dropped : droppedLastDeliveries) {
+        for (TrackedDelivery dropped : droppedLastDeliveries) {
+            dropped.cancelBufferedOnDrop();
+            Message msg = dropped.message();
             log.error("JetStream listener '" + id + "' graceful shutdown deadline expired; "
                     + "dropping unstarted final-delivery message WITHOUT ack/nak "
                     + "(stream='" + session.stream + "', durable='" + session.durable
-                    + "', streamSequence=" + streamSequenceOf(dropped)
-                    + ", deliveredCount=" + deliveredCountOf(dropped) + ")");
+                    + "', streamSequence=" + streamSequenceOf(msg)
+                    + ", deliveredCount=" + deliveredCountOf(msg) + ")");
             session.ledger.onBufferedMessageDiscarded();
         }
 
-        List<TrackedDelivery> expiredInFlight = new ArrayList<>(session.activeDeliveries);
         int revokedCount = 0;
         for (TrackedDelivery delivery : expiredInFlight) {
             if (delivery.onShutdownExpired()) {
@@ -417,29 +433,75 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
     }
 
     private void markStoppedOnConnectionClosed(Session session) {
-        boolean transitioned = false;
         lifecycleLock.lock();
         try {
-            // 仅当本会话仍处于 RUNNING 时收敛为 STOPPED，避免与并发 stop() 的 STOPPING 收尾流程竞态
-            if (this.activeSession == session && this.state == LifecycleState.RUNNING) {
-                session.queueLock.lock();
-                try {
-                    session.accepting = false;
-                } finally {
-                    session.queueLock.unlock();
-                }
-                session.ledger.stop();
-                this.activeSession = null;
-                this.state = LifecycleState.STOPPED;
-                stoppedCondition.signalAll();
-                transitioned = true;
+            // 仅当本会话仍处于 RUNNING 时转入 STOPPING，阻断清理完成前的重叠 start()
+            if (this.activeSession != session || this.state != LifecycleState.RUNNING) {
+                return;
             }
+            this.state = LifecycleState.STOPPING;
         } finally {
             lifecycleLock.unlock();
         }
-        if (transitioned) {
-            // 温和关闭会话执行器，保留已派发在途任务自行收尾，绝不在拉取线程内阻塞互等
+
+        try {
+            List<TrackedDelivery> bufferedToDrop = new ArrayList<>();
+            List<TrackedDelivery> expiredInFlight;
+            session.queueLock.lock();
+            try {
+                session.accepting = false;
+                session.graceExpired = true;
+                TrackedDelivery queued;
+                while ((queued = session.pendingQueue.poll()) != null) {
+                    queued.setCreditPhase(CreditPhase.RELEASED);
+                    bufferedToDrop.add(queued);
+                }
+                while ((queued = session.shutdownLastDeliveryQueue.poll()) != null) {
+                    queued.setCreditPhase(CreditPhase.RELEASED);
+                    bufferedToDrop.add(queued);
+                }
+                expiredInFlight = new ArrayList<>(session.activeDeliveries);
+            } finally {
+                session.queueLock.unlock();
+            }
+
+            session.ledger.stop();
+            PullFetchSource.PullBatch fetch = session.activeFetch.get();
+            if (fetch != null) {
+                try {
+                    fetch.stop();
+                } catch (RuntimeException ex) {
+                    log.debug("连接关闭清理 FetchBatch 时发生异常: id='" + id + "'", ex);
+                }
+            }
+
+            // 连接已 CLOSED，直接撤销并停止续期定时器，不发起必然失败的网络 NAK
+            for (TrackedDelivery delivery : bufferedToDrop) {
+                delivery.cancelBufferedOnDrop();
+                session.ledger.onBufferedMessageDiscarded();
+            }
+            for (TrackedDelivery delivery : expiredInFlight) {
+                delivery.onShutdownExpired();
+            }
+
             session.executor.shutdown();
+            try {
+                if (!session.executor.awaitTermination(500, TimeUnit.MILLISECONDS)) {
+                    session.executor.shutdownNow();
+                }
+            } catch (InterruptedException ex) {
+                session.executor.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+        } finally {
+            lifecycleLock.lock();
+            try {
+                this.activeSession = null;
+                this.state = LifecycleState.STOPPED;
+                stoppedCondition.signalAll();
+            } finally {
+                lifecycleLock.unlock();
+            }
         }
     }
 
@@ -460,6 +522,19 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                 }
                 backoffMillis = nextBackoff(backoffMillis);
                 continue;
+            }
+
+            // Consumer/Stream 缺失或上次重绑失败时，必须重绑并校验成功后才允许继续拉取
+            if (session.rebindRequired) {
+                pullFetchSource.invalidate();
+                if (!tryRebindConsumer(session)) {
+                    if (!sleepInterruptibly(backoffMillis, session)) {
+                        return;
+                    }
+                    backoffMillis = nextBackoff(backoffMillis);
+                    continue;
+                }
+                backoffMillis = INITIAL_BACKOFF_MILLIS;
             }
 
             ConsumerConfiguration cfg = session.activeConsumerConfig;
@@ -548,21 +623,68 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         enum Disposition {
             ENQUEUED,
             NAK_NOW,
-            DROP_FINAL_EXPIRED
+            DROP_FINAL_EXPIRED,
+            DROP_REVOKED
+        }
+
+        // 先做无锁快检，避免停机过期或必 NAK 的消息无谓启动续期定时器
+        boolean fastAccepting = session.accepting;
+        boolean fastGraceExpired = session.graceExpired;
+        if (!fastAccepting && (fastGraceExpired || !isLastDelivery(session, msg))) {
+            if (isLastDelivery(session, msg)) {
+                log.error("JetStream listener '" + id + "' received final-delivery message after shutdown grace expired; "
+                        + "dropping WITHOUT ack/nak (stream='" + session.stream + "', durable='" + session.durable
+                        + "', streamSequence=" + streamSequenceOf(msg)
+                        + ", deliveredCount=" + deliveredCountOf(msg) + ")");
+            } else {
+                nakSafely(session, msg, "shutdown-boundary");
+            }
+            session.ledger.onBufferedMessageDiscarded();
+            return;
+        }
+
+        TrackedDelivery delivery;
+        if (ackMode == AckMode.AUTO) {
+            AutoDelivery autoDelivery = new AutoDelivery(session, msg, session.activeConsumerConfig);
+            autoDelivery.setCreditPhase(CreditPhase.BUFFERED);
+            if (autoInProgressEnabled) {
+                try {
+                    autoDelivery.startRenewalTimers();
+                } catch (RuntimeException ex) {
+                    autoDelivery.cancelBufferedOnDrop();
+                    log.error("JetStream listener '" + id
+                            + "' failed to schedule auto-in-progress timers; skipping invocation and discarding buffered permit "
+                            + "(stream='" + session.stream + "', durable='" + session.durable
+                            + "', streamSequence=" + streamSequenceOf(msg)
+                            + ", deliveredCount=" + deliveredCountOf(msg) + ")", ex);
+                    session.ledger.onBufferedMessageDiscarded();
+                    return;
+                }
+            }
+            delivery = autoDelivery;
+        } else {
+            ManualDelivery manualDelivery = new ManualDelivery(session, msg);
+            manualDelivery.setCreditPhase(CreditPhase.BUFFERED);
+            delivery = manualDelivery;
         }
 
         Disposition disposition;
         session.queueLock.lock();
         try {
-            if (session.accepting) {
-                session.pendingQueue.add(msg);
+            if (delivery.isExpiredOrRevoked()) {
+                delivery.setCreditPhase(CreditPhase.RELEASED);
+                disposition = Disposition.DROP_REVOKED;
+            } else if (session.accepting) {
+                session.pendingQueue.add(delivery);
                 disposition = Disposition.ENQUEUED;
             } else if (!session.graceExpired && isLastDelivery(session, msg)) {
-                session.shutdownLastDeliveryQueue.add(msg);
+                session.shutdownLastDeliveryQueue.add(delivery);
                 disposition = Disposition.ENQUEUED;
             } else if (isLastDelivery(session, msg)) {
+                delivery.setCreditPhase(CreditPhase.RELEASED);
                 disposition = Disposition.DROP_FINAL_EXPIRED;
             } else {
+                delivery.setCreditPhase(CreditPhase.RELEASED);
                 disposition = Disposition.NAK_NOW;
             }
         } finally {
@@ -571,11 +693,17 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
 
         switch (disposition) {
             case ENQUEUED -> tryDispatch(session);
+            case DROP_REVOKED -> {
+                delivery.cancelBufferedOnDrop();
+                session.ledger.onBufferedMessageDiscarded();
+            }
             case NAK_NOW -> {
+                delivery.cancelBufferedOnDrop();
                 nakSafely(session, msg, "shutdown-boundary");
                 session.ledger.onBufferedMessageDiscarded();
             }
             case DROP_FINAL_EXPIRED -> {
+                delivery.cancelBufferedOnDrop();
                 log.error("JetStream listener '" + id + "' received final-delivery message after shutdown grace expired; "
                         + "dropping WITHOUT ack/nak (stream='" + session.stream + "', durable='" + session.durable
                         + "', streamSequence=" + streamSequenceOf(msg)
@@ -586,11 +714,12 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
     }
 
     private void tryDispatch(Session session) {
-        List<Message> toDispatch = null;
+        List<TrackedDelivery> toDispatch = null;
+        List<TrackedDelivery> expiredBuffered = null;
         session.queueLock.lock();
         try {
             while (true) {
-                Deque<Message> source;
+                Deque<TrackedDelivery> source;
                 if (session.accepting) {
                     source = session.pendingQueue;
                 } else if (!session.graceExpired) {
@@ -598,59 +727,82 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                 } else {
                     break;
                 }
-                if (source.isEmpty()) {
+                TrackedDelivery head = source.peek();
+                if (head == null) {
                     break;
+                }
+                if (head.isExpiredOrRevoked()) {
+                    source.poll();
+                    head.setCreditPhase(CreditPhase.RELEASED);
+                    if (expiredBuffered == null) {
+                        expiredBuffered = new ArrayList<>(1);
+                    }
+                    expiredBuffered.add(head);
+                    if (session.inFlightCount == 0 && session.shutdownLastDeliveryQueue.isEmpty()) {
+                        session.idleCondition.signalAll();
+                    }
+                    continue;
                 }
                 if (!session.ledger.tryAcquireExecutionSlot()) {
                     break;
                 }
-                Message msg = source.poll();
-                if (msg == null) {
-                    break;
-                }
+                source.poll();
+                // 必须在 queueLock 临界区内原子完成 IN_FLIGHT 切换、计数递增与 activeDeliveries 注册
+                head.setCreditPhase(CreditPhase.IN_FLIGHT);
                 session.inFlightCount++;
+                session.activeDeliveries.add(head);
                 if (toDispatch == null) {
                     toDispatch = new ArrayList<>(1);
                 }
-                toDispatch.add(msg);
+                toDispatch.add(head);
             }
         } finally {
             session.queueLock.unlock();
         }
 
+        if (expiredBuffered != null) {
+            for (TrackedDelivery expired : expiredBuffered) {
+                expired.cancelBufferedOnDrop();
+                session.ledger.onBufferedMessageDiscarded();
+            }
+        }
+
         if (toDispatch == null) {
             return;
         }
-        for (Message msg : toDispatch) {
-            submitMessage(session, msg);
+        for (TrackedDelivery delivery : toDispatch) {
+            submitDelivery(session, delivery);
         }
     }
 
-    private void submitMessage(Session session, Message msg) {
-        if (ackMode == AckMode.AUTO) {
-            AutoDelivery delivery = new AutoDelivery(session, msg, session.activeConsumerConfig);
-            session.activeDeliveries.add(delivery);
-            try {
-                session.executor.execute(delivery::run);
-            } catch (RejectedExecutionException ex) {
-                // 仅在极端停机竞态下触发：不 ack，避免误确认；按最后投递规则决定是否 nak
-                if (!isLastDelivery(session, msg)) {
-                    nakSafely(session, msg, "executor-rejected");
-                }
-                delivery.releaseSlotOnce();
-            }
-        } else {
-            ManualDelivery delivery = new ManualDelivery(session, msg);
-            session.activeDeliveries.add(delivery);
-            try {
-                session.executor.execute(delivery::run);
-            } catch (RejectedExecutionException ex) {
-                if (!isLastDelivery(session, msg)) {
-                    nakSafely(session, msg, "executor-rejected");
-                }
-                delivery.releaseSlotOnce();
-            }
+    private void submitDelivery(Session session, TrackedDelivery delivery) {
+        try {
+            session.executor.execute(delivery::run);
+        } catch (RejectedExecutionException ex) {
+            delivery.onSubmitRejected();
         }
+    }
+
+    private boolean discardBufferedDelivery(Session session, TrackedDelivery delivery) {
+        boolean removed = false;
+        session.queueLock.lock();
+        try {
+            if (delivery.creditPhase() == CreditPhase.BUFFERED) {
+                if (session.pendingQueue.remove(delivery) || session.shutdownLastDeliveryQueue.remove(delivery)) {
+                    delivery.setCreditPhase(CreditPhase.RELEASED);
+                    removed = true;
+                    if (session.inFlightCount == 0 && session.shutdownLastDeliveryQueue.isEmpty()) {
+                        session.idleCondition.signalAll();
+                    }
+                }
+            }
+        } finally {
+            session.queueLock.unlock();
+        }
+        if (removed) {
+            session.ledger.onBufferedMessageDiscarded();
+        }
+        return removed;
     }
 
     private void releaseExecutionSlot(Session session, TrackedDelivery delivery) {
@@ -660,6 +812,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         boolean shouldSignalIdle;
         session.queueLock.lock();
         try {
+            delivery.setCreditPhase(CreditPhase.RELEASED);
             session.inFlightCount--;
             shouldSignalIdle = session.inFlightCount == 0 && session.shutdownLastDeliveryQueue.isEmpty();
             if (shouldSignalIdle) {
@@ -693,6 +846,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             log.warn("JetStream listener '" + id + "' detected missing/deleted consumer (status=" + code + " '"
                     + statusMsg + "'); invalidating context and attempting rebind "
                     + "(stream='" + session.stream + "', durable='" + session.durable + "')");
+            session.rebindRequired = true;
             pullFetchSource.invalidate();
             if (tryRebindConsumer(session)) {
                 return INITIAL_BACKOFF_MILLIS;
@@ -717,12 +871,14 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         if (apiCode == ERR_CONSUMER_NOT_FOUND) {
             log.warn("JetStream listener '" + id + "' hit API 10014 (consumer not found); attempting rebind "
                     + "(stream='" + session.stream + "', durable='" + session.durable + "')");
+            session.rebindRequired = true;
             if (tryRebindConsumer(session)) {
                 return INITIAL_BACKOFF_MILLIS;
             }
         } else if (apiCode == ERR_STREAM_NOT_FOUND) {
             log.warn("JetStream listener '" + id + "' hit API 10059 (stream not found); backing off "
                     + backoffMillis + "ms (stream='" + session.stream + "', durable='" + session.durable + "')");
+            session.rebindRequired = true;
         } else {
             log.warn("JetStream listener '" + id + "' hit JetStream API error " + apiCode + ": "
                     + ex.getMessage() + "; backing off " + backoffMillis + "ms");
@@ -742,6 +898,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                 EffectiveAckWindowCalculator.validateForAutoInProgress(id, rebound.stream(), rebound.durable(), cfg);
             }
             session.activeConsumerConfig = cfg;
+            session.rebindRequired = false;
             log.info("JetStream listener '" + id + "' successfully rebound consumer "
                     + "(stream='" + rebound.stream() + "', durable='" + rebound.durable()
                     + "', consumerCreated=" + rebound.consumerCreated() + ")");
@@ -805,7 +962,21 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
     }
 
     private interface TrackedDelivery {
+        void run();
+
+        Message message();
+
         boolean onShutdownExpired();
+
+        void cancelBufferedOnDrop();
+
+        void onSubmitRejected();
+
+        boolean isExpiredOrRevoked();
+
+        CreditPhase creditPhase();
+
+        void setCreditPhase(CreditPhase phase);
     }
 
     /**
@@ -817,15 +988,20 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         private final ConsumerConfiguration consumerConfig;
         private final long streamSequence;
         private final long deliveredCount;
+        private final boolean hasMaxDeadline;
+        private final long maxDeadlineNanos;
 
         private final AtomicReference<DeliveryState> deliveryState = new AtomicReference<>(DeliveryState.ACTIVE);
         private final AtomicBoolean slotReleased = new AtomicBoolean(false);
         private final ReentrantLock ackLock = new ReentrantLock();
+        private final ReentrantLock timerLock = new ReentrantLock();
+        private boolean timersClosed;
+        private CreditPhase creditPhase = CreditPhase.IN_FLIGHT;
 
         @Nullable
-        private volatile ScheduledFuture<?> inProgressFuture;
+        private ScheduledFuture<?> inProgressFuture;
         @Nullable
-        private volatile ScheduledFuture<?> maxDurationFuture;
+        private ScheduledFuture<?> maxDurationFuture;
         @Nullable
         private volatile CompletableFuture<?> asyncFuture;
         @Nullable
@@ -837,33 +1013,76 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             this.consumerConfig = consumerConfig;
             this.streamSequence = streamSequenceOf(message);
             this.deliveredCount = deliveredCountOf(message);
+            this.hasMaxDeadline = autoInProgressEnabled;
+            this.maxDeadlineNanos = autoInProgressEnabled
+                    ? System.nanoTime() + Math.max(1L, autoInProgressMaxDuration.toNanos())
+                    : 0L;
         }
 
-        void run() {
-            if (deliveryState.get() != DeliveryState.ACTIVE) {
+        @Override
+        public Message message() {
+            return message;
+        }
+
+        @Override
+        public CreditPhase creditPhase() {
+            return creditPhase;
+        }
+
+        @Override
+        public void setCreditPhase(CreditPhase phase) {
+            this.creditPhase = phase;
+        }
+
+        @Override
+        public boolean isExpiredOrRevoked() {
+            return deliveryState.get() != DeliveryState.ACTIVE || isDeadlineOrGraceExpired();
+        }
+
+        private boolean isDeadlineOrGraceExpired() {
+            return session.graceExpired
+                    || (hasMaxDeadline && (System.nanoTime() - maxDeadlineNanos) >= 0L);
+        }
+
+        void startRenewalTimers() {
+            long maxDelayNanos = Math.max(1L, autoInProgressMaxDuration.toNanos());
+            timerLock.lock();
+            try {
+                if (timersClosed || deliveryState.get() != DeliveryState.ACTIVE || session.graceExpired) {
+                    return;
+                }
+                ScheduledFuture<?> maxFuture = sharedTimer.schedule(
+                        () -> Thread.ofVirtual().start(this::onMaxDurationReached),
+                        maxDelayNanos,
+                        TimeUnit.NANOSECONDS);
+                this.maxDurationFuture = maxFuture;
+                if (timersClosed || deliveryState.get() != DeliveryState.ACTIVE || session.graceExpired) {
+                    maxFuture.cancel(false);
+                    return;
+                }
+            } finally {
+                timerLock.unlock();
+            }
+
+            Duration firstInterval = EffectiveAckWindowCalculator.firstRenewalInterval(consumerConfig, deliveredCount);
+            scheduleNextInProgress(firstInterval);
+        }
+
+        @Override
+        public void run() {
+            if (isExpiredOrRevoked()) {
+                deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.REVOKED);
+                cancelTimers();
                 releaseSlotOnce();
                 return;
             }
             syncWorkerThread = Thread.currentThread();
+            boolean asyncHandedOff = false;
+            AtomicBoolean outcomeInvoked = new AtomicBoolean(false);
             try {
-                if (autoInProgressEnabled) {
-                    try {
-                        scheduleRenewalTimers();
-                    } catch (RuntimeException ex) {
-                        cancelTimers();
-                        deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.REVOKED);
-                        log.error("JetStream listener '" + id
-                                + "' failed to schedule auto-in-progress timers; skipping invocation and releasing slot "
-                                + "(stream='" + session.stream + "', durable='" + session.durable
-                                + "', streamSequence=" + streamSequence
-                                + ", deliveredCount=" + deliveredCount + ")", ex);
-                        releaseSlotOnce();
-                        return;
-                    }
-                }
-
-                // 调度期间若已因 maxDuration 或停机被撤销，禁止再进入业务方法
-                if (deliveryState.get() != DeliveryState.ACTIVE) {
+                // 先发布 syncWorkerThread 再复核停机/截止时间，构成双向内存屏障
+                if (isExpiredOrRevoked()) {
+                    deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.REVOKED);
                     cancelTimers();
                     releaseSlotOnce();
                     return;
@@ -873,6 +1092,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                         message,
                         null,
                         (result, error) -> {
+                            outcomeInvoked.set(true);
                             if (error != null) {
                                 settleFailure(error);
                             } else {
@@ -881,6 +1101,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                         },
                         null);
                 if (returned != null) {
+                    asyncHandedOff = true;
                     this.asyncFuture = returned;
                     // 若 maxDuration / shutdown 已在 invoke() 返回前撤销，立即补一次取消
                     if (deliveryState.get() == DeliveryState.REVOKED && !returned.isDone()) {
@@ -890,41 +1111,43 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             } finally {
                 // 仅在同步调用栈内保留中断目标，防止方法返回异步 Future 后误中断复用的虚拟线程
                 syncWorkerThread = null;
+                if (!asyncHandedOff && !outcomeInvoked.get()) {
+                    cancelTimers();
+                    releaseSlotOnce();
+                }
             }
-        }
-
-        private void scheduleRenewalTimers() {
-            Duration maxDur = autoInProgressMaxDuration;
-            ScheduledFuture<?> maxFuture = sharedTimer.schedule(
-                    () -> Thread.ofVirtual().start(this::onMaxDurationReached),
-                    Math.max(1L, maxDur.toNanos()),
-                    TimeUnit.NANOSECONDS);
-            this.maxDurationFuture = maxFuture;
-            if (deliveryState.get() != DeliveryState.ACTIVE) {
-                maxFuture.cancel(false);
-                return;
-            }
-
-            Duration firstInterval = EffectiveAckWindowCalculator.firstRenewalInterval(consumerConfig, deliveredCount);
-            scheduleNextInProgress(firstInterval);
         }
 
         private void scheduleNextInProgress(Duration delay) {
-            if (deliveryState.get() != DeliveryState.ACTIVE || session.graceExpired) {
+            if (isExpiredOrRevoked()) {
                 return;
             }
-            ScheduledFuture<?> next = sharedTimer.schedule(
-                    () -> Thread.ofVirtual().start(this::performInProgress),
-                    Math.max(1L, delay.toNanos()),
-                    TimeUnit.NANOSECONDS);
-            this.inProgressFuture = next;
-            if (deliveryState.get() != DeliveryState.ACTIVE || session.graceExpired) {
-                next.cancel(false);
+            timerLock.lock();
+            try {
+                if (timersClosed || isExpiredOrRevoked()) {
+                    return;
+                }
+                ScheduledFuture<?> next = sharedTimer.schedule(
+                        () -> Thread.ofVirtual().start(this::performInProgress),
+                        Math.max(1L, delay.toNanos()),
+                        TimeUnit.NANOSECONDS);
+                this.inProgressFuture = next;
+                if (timersClosed || isExpiredOrRevoked()) {
+                    next.cancel(false);
+                }
+            } finally {
+                timerLock.unlock();
             }
         }
 
         private void performInProgress() {
-            if (deliveryState.get() != DeliveryState.ACTIVE || session.graceExpired) {
+            if (deliveryState.get() != DeliveryState.ACTIVE) {
+                return;
+            }
+            if (isDeadlineOrGraceExpired()) {
+                if (!session.graceExpired) {
+                    onMaxDurationReached();
+                }
                 return;
             }
             // 使用 tryLock 非阻塞尝试：若终态 ack/nak/term 已持锁则直接放弃本轮续期
@@ -933,6 +1156,9 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             }
             try {
                 if (deliveryState.get() != DeliveryState.ACTIVE) {
+                    return;
+                }
+                if (isDeadlineOrGraceExpired()) {
                     return;
                 }
                 message.inProgress();
@@ -945,7 +1171,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                 ackLock.unlock();
             }
 
-            if (deliveryState.get() == DeliveryState.ACTIVE && !session.graceExpired) {
+            if (deliveryState.get() == DeliveryState.ACTIVE && !isDeadlineOrGraceExpired()) {
                 Duration nextInterval = EffectiveAckWindowCalculator.subsequentRenewalInterval(
                         consumerConfig, deliveredCount);
                 scheduleNextInProgress(nextInterval);
@@ -958,11 +1184,13 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             }
             cancelTimers();
             cancelActiveExecution();
+            boolean discardedBuffered = discardBufferedDelivery(session, this);
             log.error("JetStream listener '" + id + "' auto-in-progress max-duration (" + autoInProgressMaxDuration
                     + ") reached; revoked acknowledgment eligibility and cancelled execution "
                     + "(stream='" + session.stream + "', durable='" + session.durable
-                    + "', streamSequence=" + streamSequence + ", deliveredCount=" + deliveredCount + ")");
-            releaseSlotOnce();
+                    + "', streamSequence=" + streamSequence + ", deliveredCount=" + deliveredCount
+                    + ", discardedBuffered=" + discardedBuffered + ")");
+            // 在途同步业务忽略中断时绝不提前释放执行槽位，避免突破 concurrency 上限；槽位交由业务退出时归还
         }
 
         @Override
@@ -976,7 +1204,32 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             return true;
         }
 
+        @Override
+        public void cancelBufferedOnDrop() {
+            deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.REVOKED);
+            cancelTimers();
+        }
+
+        @Override
+        public void onSubmitRejected() {
+            deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.REVOKED);
+            cancelTimers();
+            if (!session.graceExpired && !isLastDelivery(session, message)) {
+                nakSafely(session, message, "executor-rejected");
+            }
+            releaseSlotOnce();
+        }
+
         private void settleSuccess() {
+            if (isDeadlineOrGraceExpired()) {
+                deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.REVOKED);
+                cancelTimers();
+                log.warn("JetStream listener '" + id + "' completed late after max-duration/shutdown deadline; "
+                        + "skipping ACK (stream='" + session.stream + "', durable='" + session.durable
+                        + "', streamSequence=" + streamSequence + ", deliveredCount=" + deliveredCount + ")");
+                releaseSlotOnce();
+                return;
+            }
             if (!deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.COMPLETED)) {
                 log.warn("JetStream listener '" + id + "' completed late after acknowledgment eligibility was revoked; "
                         + "skipping ACK (stream='" + session.stream + "', durable='" + session.durable
@@ -999,6 +1252,15 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         }
 
         private void settleFailure(Throwable error) {
+            if (isDeadlineOrGraceExpired()) {
+                deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.REVOKED);
+                cancelTimers();
+                log.warn("JetStream listener '" + id + "' failed late after max-duration/shutdown deadline; "
+                        + "skipping NAK/TERM (stream='" + session.stream + "', durable='" + session.durable
+                        + "', streamSequence=" + streamSequence + ", deliveredCount=" + deliveredCount + ")", error);
+                releaseSlotOnce();
+                return;
+            }
             if (!deliveryState.compareAndSet(DeliveryState.ACTIVE, DeliveryState.COMPLETED)) {
                 log.warn("JetStream listener '" + id + "' failed late after acknowledgment eligibility was revoked; "
                         + "skipping NAK/TERM (stream='" + session.stream + "', durable='" + session.durable
@@ -1086,11 +1348,21 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         }
 
         private void cancelTimers() {
-            ScheduledFuture<?> renewal = this.inProgressFuture;
+            ScheduledFuture<?> renewal;
+            ScheduledFuture<?> maxFuture;
+            timerLock.lock();
+            try {
+                timersClosed = true;
+                renewal = this.inProgressFuture;
+                maxFuture = this.maxDurationFuture;
+                this.inProgressFuture = null;
+                this.maxDurationFuture = null;
+            } finally {
+                timerLock.unlock();
+            }
             if (renewal != null) {
                 renewal.cancel(false);
             }
-            ScheduledFuture<?> maxFuture = this.maxDurationFuture;
             if (maxFuture != null) {
                 maxFuture.cancel(false);
             }
@@ -1126,6 +1398,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         private final DefaultJetStreamAcknowledgment acknowledgment;
         private final AtomicBoolean revoked = new AtomicBoolean(false);
         private final AtomicBoolean slotReleased = new AtomicBoolean(false);
+        private CreditPhase creditPhase = CreditPhase.IN_FLIGHT;
         @Nullable
         private volatile Thread workerThread;
 
@@ -1135,15 +1408,40 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             this.streamSequence = streamSequenceOf(message);
             this.deliveredCount = deliveredCountOf(message);
             this.acknowledgment = invoker.hasJetStreamAcknowledgment()
-                    ? new DefaultJetStreamAcknowledgment(message)
+                    ? new DefaultJetStreamAcknowledgment(message, () -> session.graceExpired)
                     : null;
         }
 
-        void run() {
-            // 先发布 workerThread 再读 revoked，与 onShutdownExpired() 的先置 revoked 再读 workerThread 构成双向内存屏障
+        @Override
+        public Message message() {
+            return message;
+        }
+
+        @Override
+        public CreditPhase creditPhase() {
+            return creditPhase;
+        }
+
+        @Override
+        public void setCreditPhase(CreditPhase phase) {
+            this.creditPhase = phase;
+        }
+
+        @Override
+        public boolean isExpiredOrRevoked() {
+            return revoked.get() || session.graceExpired;
+        }
+
+        @Override
+        public void run() {
+            // 先发布 workerThread 再读 revoked/graceExpired，与停机撤销构成双向内存屏障
             workerThread = Thread.currentThread();
             try {
-                if (revoked.get()) {
+                if (isExpiredOrRevoked()) {
+                    revoked.compareAndSet(false, true);
+                    if (acknowledgment != null) {
+                        acknowledgment.revoke();
+                    }
                     releaseSlotOnce();
                     return;
                 }
@@ -1177,7 +1475,7 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
                             try {
                                 if (acknowledgment != null) {
                                     acknowledgment.term();
-                                } else {
+                                } else if (!isExpiredOrRevoked()) {
                                     message.term();
                                 }
                             } catch (RuntimeException ex) {
@@ -1207,6 +1505,23 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
             return stateChanged || ackRevoked || interrupted;
         }
 
+        @Override
+        public void cancelBufferedOnDrop() {
+            revoked.compareAndSet(false, true);
+            if (acknowledgment != null) {
+                acknowledgment.revoke();
+            }
+        }
+
+        @Override
+        public void onSubmitRejected() {
+            cancelBufferedOnDrop();
+            if (!session.graceExpired && !isLastDelivery(session, message)) {
+                nakSafely(session, message, "executor-rejected");
+            }
+            releaseSlotOnce();
+        }
+
         private void releaseSlotOnce() {
             if (slotReleased.compareAndSet(false, true)) {
                 releaseExecutionSlot(session, this);
@@ -1224,14 +1539,15 @@ public class JetStreamListenerContainer implements ManagedListenerContainer {
         final ExecutorService executor;
         final ReentrantLock queueLock = new ReentrantLock();
         final Condition idleCondition = queueLock.newCondition();
-        final Deque<Message> pendingQueue = new ArrayDeque<>();
-        final Deque<Message> shutdownLastDeliveryQueue = new ArrayDeque<>();
+        final Deque<TrackedDelivery> pendingQueue = new ArrayDeque<>();
+        final Deque<TrackedDelivery> shutdownLastDeliveryQueue = new ArrayDeque<>();
         final Set<TrackedDelivery> activeDeliveries = ConcurrentHashMap.newKeySet();
         final AtomicReference<PullFetchSource.PullBatch> activeFetch = new AtomicReference<>();
 
         volatile ConsumerConfiguration activeConsumerConfig;
         volatile boolean accepting = true;
         volatile boolean graceExpired = false;
+        volatile boolean rebindRequired = false;
         int inFlightCount;
         @Nullable
         volatile Thread pullThread;

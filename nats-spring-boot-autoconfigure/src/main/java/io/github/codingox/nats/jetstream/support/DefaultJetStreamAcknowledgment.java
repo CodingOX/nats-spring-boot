@@ -6,6 +6,7 @@ package io.github.codingox.nats.jetstream.support;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 import io.github.codingox.nats.jetstream.JetStreamAcknowledgment;
 import io.nats.client.Message;
@@ -25,11 +26,20 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
     }
 
     private final Message message;
+    private final BooleanSupplier externalRevoked;
     private final ReentrantLock lock = new ReentrantLock();
     private volatile State state = State.ACTIVE;
 
     public DefaultJetStreamAcknowledgment(Message message) {
+        this(message, () -> false);
+    }
+
+    /**
+     * 构造支持外部撤销状态（如会话优雅停机宽限期过期）联动的确认句柄。
+     */
+    public DefaultJetStreamAcknowledgment(Message message, BooleanSupplier externalRevoked) {
         this.message = Objects.requireNonNull(message, "message must not be null");
+        this.externalRevoked = Objects.requireNonNull(externalRevoked, "externalRevoked must not be null");
     }
 
     @Override
@@ -100,6 +110,9 @@ public final class DefaultJetStreamAcknowledgment implements JetStreamAcknowledg
     }
 
     private void ensureActiveLocked() {
+        if (state == State.ACTIVE && externalRevoked.getAsBoolean()) {
+            state = State.REVOKED;
+        }
         if (state == State.TERMINAL) {
             throw new IllegalStateException("Message has already been acknowledged or terminated");
         }

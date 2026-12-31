@@ -103,4 +103,31 @@ class DefaultJetStreamAcknowledgmentTest {
         verify(message, never()).term();
         verify(message, never()).inProgress();
     }
+
+    @Test
+    void externalRevocationFlagBlocksSubsequentOperations() {
+        Message message = mock(Message.class);
+        java.util.concurrent.atomic.AtomicBoolean externallyRevoked =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        DefaultJetStreamAcknowledgment ack =
+                new DefaultJetStreamAcknowledgment(message, externallyRevoked::get);
+
+        ack.inProgress();
+        externallyRevoked.set(true);
+
+        assertThatThrownBy(ack::ack)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("revoked");
+        assertThatThrownBy(ack::nak).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> ack.nakWithDelay(Duration.ofSeconds(1))).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(ack::term).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(ack::inProgress).isInstanceOf(IllegalStateException.class);
+
+        verify(message, times(1)).inProgress();
+        verify(message, never()).ack();
+        verify(message, never()).nak();
+        verify(message, never()).term();
+        assertThat(ack.isAcknowledged()).isFalse();
+        assertThat(ack.revoke()).isFalse();
+    }
 }
