@@ -23,3 +23,6 @@ Thumbs.db
 
 # Logs
 *.log
+
+# 本地临时产物（会话交接等）
+.scratch/
