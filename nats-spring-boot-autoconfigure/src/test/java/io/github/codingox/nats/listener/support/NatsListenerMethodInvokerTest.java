@@ -11,6 +11,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -329,6 +330,33 @@ class NatsListenerMethodInvokerTest {
                 ListenerInvocationMode.JETSTREAM_MANUAL, codec, s -> s);
         assertThat(manualRaw.hasJetStreamAcknowledgment()).isFalse();
         assertThat(manualRaw.hasRawMessage()).isTrue();
+    }
+
+    @Test
+    void shouldRouteArgumentResolutionFailureSeparatelyWhenCallbackProvided() {
+        ValidHandlers target = new ValidHandlers();
+        NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                target, findMethod(ValidHandlers.class, "onGenericList"), ValidHandlers.class,
+                ListenerInvocationMode.CORE_LISTENER, codec, s -> s);
+
+        Message badMessage = mockMessage("orders.created", null, "not-json".getBytes(StandardCharsets.UTF_8));
+        AtomicBoolean outcomeCalled = new AtomicBoolean(false);
+        AtomicReference<Throwable> argFailureRef = new AtomicReference<>();
+
+        CompletableFuture<?> future = invoker.invoke(
+                badMessage,
+                null,
+                (res, err) -> outcomeCalled.set(true),
+                argFailureRef::set);
+
+        assertThat(future).isNull();
+        assertThat(outcomeCalled).isFalse();
+        assertThat(argFailureRef.get()).isInstanceOf(NatsSerializationException.class);
+
+        // 未传回调时保持既有行为：回落到 outcomeConsumer
+        AtomicReference<Throwable> outcomeErrorRef = new AtomicReference<>();
+        invoker.invoke(badMessage, null, (res, err) -> outcomeErrorRef.set(err), null);
+        assertThat(outcomeErrorRef.get()).isInstanceOf(NatsSerializationException.class);
     }
 
     private void assertFailFast(Object target, String methodName, ListenerInvocationMode mode) {

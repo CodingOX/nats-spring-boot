@@ -10,6 +10,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Future;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 
 import io.github.codingox.nats.annotation.NatsHeader;
@@ -202,6 +203,19 @@ public class NatsListenerMethodInvoker {
             Message message,
             @Nullable JetStreamAcknowledgment ack,
             BiConsumer<Object, Throwable> outcomeConsumer) {
+        return invoke(message, ack, outcomeConsumer, null);
+    }
+
+    /**
+     * 调用目标监听方法，并允许将进入业务方法之前的参数解析/反序列化失败单独回调给
+     * {@code argumentResolutionFailureConsumer}（用于 JetStream MANUAL 模式自动 {@code term()} 与业务异常区分）。
+     */
+    @Nullable
+    public CompletableFuture<?> invoke(
+            Message message,
+            @Nullable JetStreamAcknowledgment ack,
+            BiConsumer<Object, Throwable> outcomeConsumer,
+            @Nullable Consumer<Throwable> argumentResolutionFailureConsumer) {
         Objects.requireNonNull(message, "message must not be null");
         Objects.requireNonNull(outcomeConsumer, "outcomeConsumer must not be null");
 
@@ -209,7 +223,12 @@ public class NatsListenerMethodInvoker {
         try {
             args = resolveArguments(message, ack);
         } catch (Throwable ex) {
-            outcomeConsumer.accept(null, ListenerExceptionUnwrapper.unwrap(ex));
+            Throwable unwrapped = ListenerExceptionUnwrapper.unwrap(ex);
+            if (argumentResolutionFailureConsumer != null) {
+                argumentResolutionFailureConsumer.accept(unwrapped);
+            } else {
+                outcomeConsumer.accept(null, unwrapped);
+            }
             return null;
         }
 
