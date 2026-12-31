@@ -162,7 +162,7 @@ public interface JetStreamTemplate {
 }
 ```
 
-- 未在 `PublishOptions` 中指定 `streamTimeout` 时，自动应用全局 `nats.jetstream.publish-timeout`（默认 `5s`）。
+- **超时归属契约**：`publish(subject, payload)`、`publish(subject, payload, messageId)` 及 `options == null`（及其 Async 对称方法）自动应用全局 `nats.jetstream.publish-timeout`（默认 `5s`）；当调用方显式传入原生 `PublishOptions` 时，Starter 完全尊重该 `PublishOptions`（包括 `PublishOptions.builder().build()` 自带的 jnats 原生默认 `2s` `streamTimeout`），不做猜测覆盖。
 - 若 `headers` 中已携带 `Nats-Msg-Id` 且 `PublishOptions` 也设置了 `messageId`，由 Starter 明确校验冲突并抛出 `IllegalArgumentException`，避免静默覆盖。
 
 ### 3.2 `@JetStreamListener`
@@ -366,7 +366,7 @@ nats:
   connection-name: ${spring.application.name:nats-spring-app}
   connection-timeout: 5s
   reconnect-wait: 2s
-  max-reconnects: -1                         # -1 表示无限重连（沿用 jnats 默认）
+  max-reconnects: -1                         # -1 表示无限重连（Starter 默认策略，覆盖 jnats 默认的 60；仅作用于断线重连）
 
   auth:                                      # 互斥校验，混配多个时启动失败
     username: ""
@@ -459,10 +459,12 @@ NatsException (abstract RuntimeException)
 
 ### 7.2 Request-Reply 错误回包协议（首版固定）
 
-为避免各服务独立修改错误头导致跨服务互操作割裂，首版**固定协议头**（遵循 NATS 规范，绝不使用保留前缀 `Nats-`）：
+为避免各服务独立修改错误协议导致跨服务互操作割裂，且遵循 NATS Header 仅允许可见 ASCII 字符的协议约束（直接写入 UTF-8 中文会触发 `jnats` 抛 `IllegalArgumentException`），首版采用**固定错误头 + UTF-8 错误体**协议（严禁使用 NATS 保留前缀 `Nats-`）：
 
-- `X-Error-Code`：稳定错误码（内置系统码：`INTERNAL_ERROR`、`INVALID_REQUEST`、`SERVICE_UNAVAILABLE`）。
-- `X-Error-Message`：安全可读描述（UTF-8）；未显式映射的未知异常默认固定返回 `"Internal error"`，除非开启 `include-error-message` 或由 `ResponderErrorHandler` 显式放行，绝不回传堆栈、SQL 或内部路径。
+- **Header `X-Error-Code`**：稳定错误码，严格限定可见 ASCII 非空白字符（内置系统码：`INTERNAL_ERROR`、`INVALID_REQUEST`、`SERVICE_UNAVAILABLE`）。
+- **Header `Content-Type`**：默认 `text/plain; charset=utf-8`。
+- **Response Body**：安全可读错误描述（UTF-8 文本，客户端按受限长度上限 4KB 读取，存在 `X-Error-Code` 时直接走错误解码，不进入正常 DTO 反序列化）；未显式映射的未知异常默认固定返回 `"Internal error"`，除非开启 `include-error-message` 或由 `ResponderErrorHandler` 显式放行，绝不回传堆栈、SQL 或内部路径。
+- **二次异常兜底**：若 `ResponderErrorHandler` 执行失败或 `extraHeaders` 含非法字符导致回包构造异常，Starter 记录 `ERROR` 日志并强制降级回包纯 ASCII 的 `X-Error-Code: INTERNAL_ERROR` + Body `"Internal error"`，绝不让调用方干等超时。
 
 ### 7.3 JetStream 重投耗尽判定与服务端 Advisory 衔接
 
@@ -500,7 +502,7 @@ boolean exhausted = effectiveMaxDeliver > 0 && deliveredCount >= effectiveMaxDel
 | --- | --- |
 | `@JetStreamListener` | 严格遵守 `prefetch` 持有总量，槽位满时停止发起 Pull 请求，消息安全留在服务端 Stream |
 | `@NatsListener` | 单监听器独立有界等待队列（默认 `nats.core.max-pending-tasks = 1024`）+ `Semaphore(concurrency)`；队列满时不阻塞 `jnats` 分发线程，非阻塞丢弃并输出限流 `WARN` 日志与过载 Metrics |
-| `@NatsResponder` | 同上使用有界等待队列；队列满时不静默丢弃让调用方干等超时，而是立即回包 `X-Error-Code: SERVICE_UNAVAILABLE` / `X-Error-Message: Service overloaded` 并记录过载 Metrics |
+| `@NatsResponder` | 同上使用有界等待队列；队列满时不静默丢弃让调用方干等超时，而是立即回包 `X-Error-Code: SERVICE_UNAVAILABLE` + Body `"Service overloaded"` 并记录过载 Metrics |
 
 ### 8.2 同步与异步（`CompletableFuture`）统一生命周期契约
 
@@ -548,7 +550,7 @@ boolean exhausted = effectiveMaxDeliver > 0 && deliveredCount >= effectiveMaxDel
 | 扩展点接口 | Bean 数量与覆盖规则 | 执行时机 | 自身抛出异常时的兜底行为 |
 | --- | --- | --- | --- |
 | `NatsMessageCodec` | 单例（`@ConditionalOnMissingBean` 替换默认实现） | 每次发布编码、请求/响应编解码、监听反序列化 | 包装为 `NatsSerializationException`（JetStream 消费侧触发 `TERM`） |
-| `ResponderErrorHandler` | 单例（`@ConditionalOnMissingBean` 替换默认实现） | `@NatsResponder` 业务或反序列化失败需要构建错误回包时 | 记录 `ERROR` 日志，回退发送安全默认头 `X-Error-Code: INTERNAL_ERROR` / `X-Error-Message: Internal error` |
+| `ResponderErrorHandler` | 单例（`@ConditionalOnMissingBean` 替换默认实现） | `@NatsResponder` 业务或反序列化失败需要构建错误回包时 | 记录 `ERROR` 日志，回退发送安全默认回包（`X-Error-Code: INTERNAL_ERROR` + UTF-8 Body `"Internal error"`） |
 | `JetStreamFailureHandler` | 单例（`@ConditionalOnMissingBean` 替换默认实现） | `@JetStreamListener(AUTO)` 本地捕获异常时 | 记录 `ERROR` 日志，兜底按默认退避 `NAK_WITH_DELAY`（若已 `exhausted` 则普通 `NAK`） |
 | `NatsConnectionOptionsCustomizer` | 允许多个 Bean（按 Spring `@Order` 顺序依次执行） | 仅当 Starter 自行创建 `Connection`、构建 `Options.Builder` 时 | 直接中断应用启动（Fail-Fast） |
 | `JetStreamConsumerCustomizer` | 允许多个 Bean（按 Spring `@Order` 顺序依次执行） | **仅在新建 Consumer 时**（`CREATE_IF_ABSENT` 且服务端不存在时）执行；已有 Consumer 不调用 | 直接中断应用启动；且所有 Customizer 执行完毕后，Starter **强制复检关键语义**（必须为 Pull、Explicit ACK、兼容 Filter Subject），违反则启动失败 |
@@ -562,7 +564,7 @@ boolean exhausted = effectiveMaxDeliver > 0 && deliveredCount >= effectiveMaxDel
 - **多模块结构**：
   - `nats-spring-boot-parent`（父 POM：统一 BOM、编译插件与依赖版本管理）
   - `nats-spring-boot-autoconfigure`（核心公开 API、注解、配置属性、消费容器与自动装配）
-  - `nats-spring-boot-starter`（对外聚合 Starter：引入 `autoconfigure`、`spring-boot-starter`、`spring-boot-starter-json` 与 `io.nats:jnats`，不含 `spring-web`）
+  - `nats-spring-boot-starter`（对外聚合 Starter：引入 `autoconfigure`、`spring-boot-starter`、`io.nats:jnats` 以及 4 个轻量 Jackson 2.x 模块 `jackson-databind` / `jackson-datatype-jdk8` / `jackson-datatype-jsr310` / `jackson-module-parameter-names`，不引入会传递带入 `spring-web` 的 `spring-boot-starter-json`；默认 `JacksonNatsMessageCodec` 在容器存在 `ObjectMapper` Bean 时优先复用，在无 `spring-web` 的纯非 Web 应用中内部自建并加载标准模块）
 - **运行与兼容基线**：
   - **JDK 21 + Maven**
   - **Spring Boot 3.5.x**（尽可能兼容 Spring Boot 3.x 整个主版本线，核心依赖仅使用 `spring-boot-autoconfigure` / `spring-core` 稳定 API）

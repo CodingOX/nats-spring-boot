@@ -31,7 +31,7 @@ public class NatsProperties {
     /** 断线重连间隔 */
     private Duration reconnectWait = Duration.ofSeconds(2);
 
-    /** 最大重连次数，-1 表示无限重连（沿用 jnats 默认） */
+    /** 最大重连次数，-1 表示无限重连（Starter 默认策略，覆盖 jnats 默认的 60；仅作用于建连后的断线重连） */
     private int maxReconnects = -1;
 
     private final Auth auth = new Auth();

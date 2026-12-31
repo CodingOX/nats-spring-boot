@@ -12,6 +12,14 @@ import org.springframework.lang.Nullable;
  * <p>
  * 直接复用原生 {@link PublishAck}、{@link Headers} 与 {@link PublishOptions}，
  * 避免维护逐字段复制的冗余包装类；同时将防重 {@code messageId}（映射 {@code Nats-Msg-Id}）作为快捷重载暴露。
+ * <p>
+ * <b>超时归属契约：</b>
+ * <ul>
+ *     <li>调用 {@code publish(subject, payload)}、{@code publish(subject, payload, messageId)}
+ *     或传入 {@code options == null}（及其异步重载）时，自动应用全局 {@code nats.jetstream.publish-timeout}（默认 5s）；</li>
+ *     <li>显式传入原生 {@link PublishOptions} 时，完全尊重调用方传入的原生对象（包含
+ *     {@code PublishOptions.builder().build()} 自带的 jnats 默认 2s {@code streamTimeout}），不做猜测覆盖。</li>
+ * </ul>
  */
 public interface JetStreamTemplate {
 

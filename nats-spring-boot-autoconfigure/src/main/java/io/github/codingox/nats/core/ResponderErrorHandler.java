@@ -6,8 +6,8 @@ import io.nats.client.Message;
  * {@link io.github.codingox.nats.annotation.NatsResponder} 异常到跨语言错误回包的映射扩展点。
  * <p>
  * 单例 Bean（通过 {@code @ConditionalOnMissingBean} 替换默认实现）。
- * 若本扩展点自身抛出异常，Starter 将记录 ERROR 日志并兜底返回
- * {@code X-Error-Code: INTERNAL_ERROR} / {@code X-Error-Message: Internal error}。
+ * 若本扩展点自身抛出异常，或返回的 {@code extraHeaders} 含非法字符导致回包构造失败，
+ * Starter 将记录 ERROR 日志并兜底返回 {@code X-Error-Code: INTERNAL_ERROR} 与 UTF-8 Body {@code "Internal error"}。
  */
 @FunctionalInterface
 public interface ResponderErrorHandler {
@@ -18,7 +18,7 @@ public interface ResponderErrorHandler {
      * @param subject 触发请求的实际 Subject
      * @param message 原始请求消息
      * @param cause   已解包 {@code CompletionException}/{@code ExecutionException} 后的业务或编解码异常
-     * @return 写入回包 Header 的错误契约
+     * @return 写入回包（{@code X-Error-Code} Header + UTF-8 Body）的错误契约
      */
     ResponderError handleError(String subject, Message message, Throwable cause);
 }

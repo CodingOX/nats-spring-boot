@@ -1,13 +1,49 @@
 package io.github.codingox.nats.jetstream.support;
 
+import org.springframework.lang.Nullable;
+
 /**
- * NATS 原生 Subject 通配符匹配与覆盖判断工具（支持 {@code *} 单级通配符与 {@code >} 尾部多级通配符）。
+ * NATS 原生 Subject 合法性校验与通配符覆盖判断工具（支持 {@code *} 单级通配符与 {@code >} 尾部多级通配符）。
  * <p>
- * 主要用于静态 Stream 映射解析，判断 Stream 声明的 Subject 模式是否覆盖监听器的目标 Subject。
+ * 职责分离：
+ * <ul>
+ *     <li>{@link #isValidSubject(String)} / {@link #isValidPublishSubject(String)} / {@link #validateSubject(String, boolean)}：
+ *     统一校验 NATS Subject 语法合法性（供注解、发布、静态 Stream 映射复用）；</li>
+ *     <li>{@link #covers(String, String)}：判断两个合法 Subject 之间的覆盖关系。</li>
+ * </ul>
  */
 public final class NatsSubjectMatcher {
 
     private NatsSubjectMatcher() {
+    }
+
+    /**
+     * 判断给定字符串是否为合法的 NATS Subject（允许 {@code *} 与尾部 {@code >} 通配符）。
+     */
+    public static boolean isValidSubject(@Nullable String subject) {
+        return isValidSubjectInternal(subject, true);
+    }
+
+    /**
+     * 判断给定字符串是否为合法的发布 Subject（禁止通配符 {@code *} 与 {@code >}）。
+     */
+    public static boolean isValidPublishSubject(@Nullable String subject) {
+        return isValidSubjectInternal(subject, false);
+    }
+
+    /**
+     * 校验 Subject 合法性，非法时抛出 {@link IllegalArgumentException}。
+     *
+     * @param subject        待校验的 Subject
+     * @param allowWildcards 是否允许通配符（订阅/过滤为 {@code true}，发布为 {@code false}）
+     * @return 原样返回合法 Subject，便于链式使用
+     */
+    public static String validateSubject(@Nullable String subject, boolean allowWildcards) {
+        if (!isValidSubjectInternal(subject, allowWildcards)) {
+            throw new IllegalArgumentException(
+                    "Invalid NATS subject" + (allowWildcards ? "" : " for publish") + ": '" + subject + "'");
+        }
+        return subject;
     }
 
     /**
@@ -22,14 +58,14 @@ public final class NatsSubjectMatcher {
      *     <li>{@code covers("order.*", "order.>")} → {@code false}</li>
      * </ul>
      */
-    public static boolean covers(String streamPattern, String targetSubject) {
-        if (streamPattern == null || streamPattern.isBlank()
-                || targetSubject == null || targetSubject.isBlank()) {
+    public static boolean covers(@Nullable String streamPattern, @Nullable String targetSubject) {
+        if (streamPattern == null || streamPattern.isEmpty()
+                || targetSubject == null || targetSubject.isEmpty()) {
             return false;
         }
         String[] pTokens = streamPattern.split("\\.", -1);
         String[] tTokens = targetSubject.split("\\.", -1);
-        if (!isValidSubjectTokens(pTokens) || !isValidSubjectTokens(tTokens)) {
+        if (!isValidSubjectTokens(pTokens, true) || !isValidSubjectTokens(tTokens, true)) {
             return false;
         }
 
@@ -56,19 +92,37 @@ public final class NatsSubjectMatcher {
         return pi == pTokens.length && ti == tTokens.length;
     }
 
-    private static boolean isValidSubjectTokens(String[] tokens) {
+    private static boolean isValidSubjectInternal(@Nullable String subject, boolean allowWildcards) {
+        if (subject == null || subject.isEmpty()) {
+            return false;
+        }
+        return isValidSubjectTokens(subject.split("\\.", -1), allowWildcards);
+    }
+
+    private static boolean isValidSubjectTokens(String[] tokens, boolean allowWildcards) {
         for (int i = 0; i < tokens.length; i++) {
             String token = tokens[i];
             if (token.isEmpty()) {
                 return false;
             }
+            // NATS 规范：token 只能包含可见 ASCII 非空白字符（禁止空格、\t、\r、\n 及控制字符）
+            for (int cIdx = 0; cIdx < token.length(); cIdx++) {
+                char c = token.charAt(cIdx);
+                if (c <= 0x20 || c >= 0x7F) {
+                    return false;
+                }
+            }
             // NATS 规范：'>' 只能独立出现在最后一级 token
-            if (token.contains(">") && (!">".equals(token) || i != tokens.length - 1)) {
-                return false;
+            if (token.contains(">")) {
+                if (!allowWildcards || !">".equals(token) || i != tokens.length - 1) {
+                    return false;
+                }
             }
             // '*' 只能作为独立 token 出现
-            if (token.contains("*") && !"*".equals(token)) {
-                return false;
+            if (token.contains("*")) {
+                if (!allowWildcards || !"*".equals(token)) {
+                    return false;
+                }
             }
         }
         return true;

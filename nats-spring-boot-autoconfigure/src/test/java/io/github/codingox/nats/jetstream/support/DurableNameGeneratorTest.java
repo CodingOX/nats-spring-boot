@@ -23,9 +23,16 @@ class DurableNameGeneratorTest {
 
     @Test
     void shouldAvoidBoundaryConcatenationCollision() {
-        String d1 = DurableNameGenerator.generate("a-b", "c");
-        String d2 = DurableNameGenerator.generate("a", "b-c");
+        // 若摘要输入缺失 '\0' 分隔符，"ab" + "c" 与 "a" + "bc" 裸拼均为 "abc" 会产生哈希碰撞
+        String d1 = DurableNameGenerator.generate("ab", "c");
+        String d2 = DurableNameGenerator.generate("a", "bc");
         assertThat(d1).isNotEqualTo(d2);
+
+        String hash1 = d1.substring(d1.lastIndexOf("--") + 2);
+        String hash2 = d2.substring(d2.lastIndexOf("--") + 2);
+        assertThat(hash1).hasSize(8);
+        assertThat(hash2).hasSize(8);
+        assertThat(hash1).isNotEqualTo(hash2);
     }
 
     @Test
