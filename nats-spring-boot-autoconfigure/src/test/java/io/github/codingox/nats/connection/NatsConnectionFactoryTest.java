@@ -4,6 +4,8 @@
 package io.github.codingox.nats.connection;
 
 import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -30,6 +32,7 @@ import org.springframework.mock.env.MockEnvironment;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * {@link NatsConnectionFactory} 选项构建、认证/TLS 装配、Customizer 顺序与建连异常转换测试。
@@ -210,7 +213,7 @@ class NatsConnectionFactoryTest {
     }
 
     @Test
-    void shouldWrapConnectFailureAndSanitizeEmbeddedUrlCredentials() {
+    void shouldWrapConnectFailureAndSanitizeEmbeddedUrlCredentialsAcrossFullStackTrace() {
         NatsProperties properties = new NatsProperties();
         properties.setServers(List.of(
                 "nats://admin:top-secret-pass@127.0.0.1:4222",
@@ -222,22 +225,36 @@ class NatsConnectionFactoryTest {
                 new DefaultResourceLoader(),
                 List.of(),
                 options -> {
-                    throw new java.io.IOException(
-                            "Unable to connect to nats://admin:top-secret-pass@127.0.0.1:4222");
+                    java.io.IOException root = new java.io.IOException(
+                            "dial failed for nats://root-user:nested-secret@127.0.0.1:4222");
+                    java.io.IOException outer = new java.io.IOException(
+                            "Unable to connect to nats://admin:top-secret-pass@127.0.0.1:4222", root);
+                    outer.addSuppressed(new IllegalStateException(
+                            "fallback failed on nats://suppressed-tok@127.0.0.1:4223"));
+                    throw outer;
                 });
 
-        assertThatThrownBy(factory::createConnection)
+        Throwable thrown = catchThrowable(factory::createConnection);
+        assertThat(thrown)
                 .isInstanceOf(NatsConnectionException.class)
                 .hasMessageContaining("连接 NATS 服务失败")
                 .hasMessageContaining("nats://***@127.0.0.1:4222")
                 .hasMessageContaining("nats://***@127.0.0.1:4223")
-                .hasMessageNotContaining("top-secret-pass")
-                .hasMessageNotContaining("my-secret-token")
                 .hasCauseInstanceOf(java.io.IOException.class);
+
+        // 验证完整堆栈（含外层、嵌套 cause 与 suppressed）绝不泄露任何明文账密或 Token
+        String fullStackTrace = stackTraceOf(thrown);
+        assertThat(fullStackTrace)
+                .contains("nats://***@127.0.0.1:4222")
+                .contains("nats://***@127.0.0.1:4223")
+                .doesNotContain("top-secret-pass")
+                .doesNotContain("my-secret-token")
+                .doesNotContain("nested-secret")
+                .doesNotContain("suppressed-tok");
     }
 
     @Test
-    void shouldRestoreInterruptFlagWhenConnectInterrupted() {
+    void shouldRestoreInterruptFlagWhenConnectInterruptedAndSanitizeCause() {
         NatsProperties properties = new NatsProperties();
         properties.setServers(List.of("nats://user:hidden@127.0.0.1:4222"));
         NatsConnectionFactory factory = new NatsConnectionFactory(
@@ -247,18 +264,28 @@ class NatsConnectionFactoryTest {
                 new DefaultResourceLoader(),
                 List.of(),
                 options -> {
-                    throw new InterruptedException("connect interrupted");
+                    throw new InterruptedException("interrupted on nats://user:hidden@127.0.0.1:4222");
                 });
 
         try {
-            assertThatThrownBy(factory::createConnection)
+            Throwable thrown = catchThrowable(factory::createConnection);
+            assertThat(thrown)
                     .isInstanceOf(NatsConnectionException.class)
                     .hasMessageContaining("nats://***@127.0.0.1:4222")
-                    .hasMessageNotContaining("hidden");
+                    .hasCauseInstanceOf(InterruptedException.class);
+            assertThat(stackTraceOf(thrown))
+                    .contains("nats://***@127.0.0.1:4222")
+                    .doesNotContain("hidden");
             assertThat(Thread.currentThread().isInterrupted()).isTrue();
         } finally {
             Thread.interrupted();
         }
+    }
+
+    private static String stackTraceOf(Throwable throwable) {
+        StringWriter sw = new StringWriter();
+        throwable.printStackTrace(new PrintWriter(sw));
+        return sw.toString();
     }
 
     @Test

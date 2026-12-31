@@ -28,6 +28,7 @@ import org.springframework.core.env.Environment;
 import org.springframework.core.io.ResourceLoader;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
@@ -60,10 +61,17 @@ class NatsConnectionLifecycleAndAutoConfigurationTest {
                 healthyConn, Duration.ofSeconds(4), true);
         assertThat(healthyLifecycle.getPhase()).isEqualTo(NatsConnectionLifecycle.PHASE);
         healthyLifecycle.start();
+        assertThat(healthyLifecycle.isRunning()).isTrue();
         healthyLifecycle.stop();
+        assertThat(healthyLifecycle.isRunning()).isFalse();
         // 二次 stop / destroy 必须幂等，不重复 drain
         healthyLifecycle.stop();
         healthyLifecycle.destroy();
+        // 已永久关闭的托管连接不允许重启生命周期
+        assertThatThrownBy(healthyLifecycle::start)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("已关闭");
+        assertThat(healthyLifecycle.isRunning()).isFalse();
 
         verify(healthyConn, times(1)).drain(Duration.ofSeconds(4));
         verify(healthyConn, never()).close();
@@ -242,6 +250,36 @@ class NatsConnectionLifecycleAndAutoConfigurationTest {
     }
 
     @Test
+    void shouldDrainOwnedConnectionWhenDownstreamBeanFailsDuringContextStartup() throws Exception {
+        Connection managedConnection = mock(Connection.class);
+        when(managedConnection.getStatus()).thenReturn(Connection.Status.CONNECTED);
+        when(managedConnection.drain(Duration.ofSeconds(3)))
+                .thenReturn(CompletableFuture.completedFuture(Boolean.TRUE));
+
+        List<String> appliedCustomizers = new ArrayList<>();
+        AtomicBoolean optionsBuilt = new AtomicBoolean(false);
+
+        contextRunner
+                .withPropertyValues(
+                        "nats.shutdown.drain-timeout=3s",
+                        "spring.application.name=demo-app")
+                .withUserConfiguration(
+                        MockConnectorFactoryConfiguration.class,
+                        FailingDownstreamBeanConfiguration.class)
+                .withBean("mockManagedConn", MockConnHolder.class,
+                        () -> new MockConnHolder(managedConnection, appliedCustomizers, optionsBuilt))
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .hasRootCauseInstanceOf(IllegalStateException.class)
+                            .hasStackTraceContaining("downstream bean failed");
+                });
+
+        // 即使下游依赖 Connection 的 Bean 初始化失败导致启动中止，已建立的托管连接也必须被优雅关闭，绝不泄漏
+        verify(managedConnection, times(1)).drain(Duration.ofSeconds(3));
+    }
+
+    @Test
     void shouldRegisterAutoConfigurationsInSpringImportsFile() {
         ImportCandidates candidates = ImportCandidates.load(
                 AutoConfiguration.class, getClass().getClassLoader());
@@ -291,6 +329,16 @@ class NatsConnectionLifecycleAndAutoConfigurationTest {
                         assertThat(options.getConnectionName()).isEqualTo("demo-app");
                         return holder.connection();
                     });
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class FailingDownstreamBeanConfiguration {
+
+        @Bean
+        Object failingConsumer(Connection connection) {
+            assertThat(connection).isNotNull();
+            throw new IllegalStateException("downstream bean failed");
         }
     }
 

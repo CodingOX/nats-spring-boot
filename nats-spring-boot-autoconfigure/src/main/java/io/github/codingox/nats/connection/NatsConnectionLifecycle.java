@@ -38,6 +38,7 @@ public class NatsConnectionLifecycle implements SmartLifecycle, DisposableBean {
     private final Connection connection;
     private final Duration drainTimeout;
     private final boolean owned;
+    private final Object lifecycleMonitor = new Object();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
@@ -47,19 +48,27 @@ public class NatsConnectionLifecycle implements SmartLifecycle, DisposableBean {
         this.owned = owned;
     }
 
+    public Connection getConnection() {
+        return connection;
+    }
+
     public boolean isOwned() {
         return owned;
     }
 
     @Override
     public void start() {
-        running.set(true);
+        synchronized (lifecycleMonitor) {
+            if (closed.get()) {
+                throw new IllegalStateException("NATS 托管连接已关闭，不支持重启生命周期");
+            }
+            running.set(true);
+        }
     }
 
     @Override
     public void stop() {
-        running.set(false);
-        closeIfOwned();
+        stopAndCloseIfOwned();
     }
 
     @Override
@@ -74,20 +83,28 @@ public class NatsConnectionLifecycle implements SmartLifecycle, DisposableBean {
 
     @Override
     public void destroy() {
-        running.set(false);
-        closeIfOwned();
+        stopAndCloseIfOwned();
+    }
+
+    /**
+     * 在状态锁内原子完成 running 复位与关闭资格抢占，随后在锁外执行阻塞 drain/close，
+     * 避免并发 start/stop 状态撕裂，同时保证已关闭托管连接不可再重启。
+     */
+    private void stopAndCloseIfOwned() {
+        boolean shouldClose;
+        synchronized (lifecycleMonitor) {
+            running.set(false);
+            shouldClose = owned && closed.compareAndSet(false, true);
+        }
+        if (shouldClose) {
+            doCloseOwnedConnection();
+        }
     }
 
     /**
      * 仅对 Starter 自建连接执行一次幂等优雅停机（先 drain，异常或超时兜底 close）。
      */
-    private void closeIfOwned() {
-        if (!owned) {
-            return;
-        }
-        if (!closed.compareAndSet(false, true)) {
-            return;
-        }
+    private void doCloseOwnedConnection() {
         if (connection.getStatus() == Connection.Status.CLOSED) {
             return;
         }

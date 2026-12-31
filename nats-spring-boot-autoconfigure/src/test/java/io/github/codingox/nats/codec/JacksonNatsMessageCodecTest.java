@@ -149,6 +149,57 @@ class JacksonNatsMessageCodecTest {
     static class ConcreteHandler extends BaseHandler<OrderEvent> {
     }
 
+    static class RecursiveTypeHolder<T extends Comparable<T>> {
+        void handleComparable(T value) {
+        }
+    }
+
+    static class SelfReferentialNode<T extends SelfReferentialNode<T>> {
+        private String label;
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(String label) {
+            this.label = label;
+        }
+
+        void handleSelf(T node) {
+        }
+    }
+
+    @Test
+    void shouldHandleSelfReferentialGenericTypeVariablesWithoutStackOverflow() throws Exception {
+        JacksonNatsMessageCodec codec = new JacksonNatsMessageCodec(emptyProvider());
+
+        // 1) 未绑定自引用 TypeVariable: T extends SelfReferentialNode<T>
+        Method selfMethod = SelfReferentialNode.class.getDeclaredMethod("handleSelf", SelfReferentialNode.class);
+        ResolvableType selfType = ResolvableType.forMethodParameter(selfMethod, 0);
+        Object decodedNode = codec.decode(
+                "{\"label\":\"root\"}".getBytes(StandardCharsets.UTF_8),
+                selfType);
+        assertThat(decodedNode).isInstanceOf(SelfReferentialNode.class);
+        assertThat(((SelfReferentialNode<?>) decodedNode).getLabel()).isEqualTo("root");
+
+        // 2) 未绑定接口自引用 TypeVariable: T extends Comparable<T>（不栈溢出，接口不可实例化时正常包装为 NatsSerializationException）
+        Method comparableMethod = RecursiveTypeHolder.class.getDeclaredMethod("handleComparable", Comparable.class);
+        ResolvableType comparableType = ResolvableType.forMethodParameter(comparableMethod, 0);
+        assertThatThrownBy(() -> codec.decode("{\"k\":\"v\"}".getBytes(StandardCharsets.UTF_8), comparableType))
+                .isInstanceOf(NatsSerializationException.class);
+
+        // 3) 兄弟分支复用同一参数化类型不应被误判为环：Map<String, List<String>> -> 含重复子类型的嵌套 Map
+        ResolvableType siblingReuseType = ResolvableType.forType(
+                new ParameterizedTypeReference<Map<String, Map<String, List<String>>>>() {
+                });
+        byte[] nestedBytes = codec.encode(Map.of("a", Map.of("x", List.of("1")), "b", Map.of("y", List.of("2"))));
+        @SuppressWarnings("unchecked")
+        Map<String, Map<String, List<String>>> decodedNested =
+                (Map<String, Map<String, List<String>>>) codec.decode(nestedBytes, siblingReuseType);
+        assertThat(decodedNested.get("a").get("x")).containsExactly("1");
+        assertThat(decodedNested.get("b").get("y")).containsExactly("2");
+    }
+
     @Test
     void shouldResolveInheritedGenericVariablesPrimitivesArraysWildcardsAndRejectNone() throws Exception {
         JacksonNatsMessageCodec codec = new JacksonNatsMessageCodec(emptyProvider());

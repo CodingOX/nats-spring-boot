@@ -3,7 +3,10 @@
 
 package io.github.codingox.nats.codec;
 
+import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Set;
 
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JavaType;
@@ -107,32 +110,50 @@ public class JacksonNatsMessageCodec implements NatsMessageCodec {
 
     /**
      * 递归将 Spring {@link ResolvableType} 转换为 Jackson {@link JavaType}，
-     * 完整保留泛型父类/接口继承链中的类型变量绑定上下文，同时正确处理原始类型、数组与通配符。
+     * 完整保留泛型父类/接口继承链中的类型变量绑定上下文，同时正确处理原始类型、数组、通配符与自引用递归泛型。
      */
     private static JavaType toJavaType(ResolvableType resolvableType, TypeFactory typeFactory) {
+        return toJavaType(resolvableType, typeFactory, new HashSet<>());
+    }
+
+    private static JavaType toJavaType(
+            ResolvableType resolvableType,
+            TypeFactory typeFactory,
+            Set<Type> visiting) {
         if (resolvableType == null || resolvableType == ResolvableType.NONE) {
             return typeFactory.constructType(Object.class);
         }
+        Type currentType = resolvableType.getType();
         // 已是具体 Class（含原始类型与普通数组），直接交由 TypeFactory 构造，避免 raw 自引用类型无限递归
-        if (resolvableType.getType() instanceof Class<?> clazz) {
+        if (currentType instanceof Class<?> clazz) {
             return typeFactory.constructType(clazz);
         }
-        if (resolvableType.isArray()) {
-            JavaType componentType = toJavaType(resolvableType.getComponentType(), typeFactory);
-            return typeFactory.constructArrayType(componentType);
-        }
         Class<?> resolved = resolvableType.resolve();
-        if (resolved == null) {
-            return typeFactory.constructType(Object.class);
+        // 当前递归路径上检测到环（如未绑定的自引用 TypeVariable: T extends Comparable<T>），回退为解析后的原始类
+        if (currentType != null && !visiting.add(currentType)) {
+            return typeFactory.constructType(resolved != null ? resolved : Object.class);
         }
-        if (resolvableType.hasGenerics()) {
-            ResolvableType[] generics = resolvableType.getGenerics();
-            JavaType[] argTypes = new JavaType[generics.length];
-            for (int i = 0; i < generics.length; i++) {
-                argTypes[i] = toJavaType(generics[i], typeFactory);
+        try {
+            if (resolvableType.isArray()) {
+                JavaType componentType = toJavaType(resolvableType.getComponentType(), typeFactory, visiting);
+                return typeFactory.constructArrayType(componentType);
             }
-            return typeFactory.constructParametricType(resolved, argTypes);
+            if (resolved == null) {
+                return typeFactory.constructType(Object.class);
+            }
+            if (resolvableType.hasGenerics()) {
+                ResolvableType[] generics = resolvableType.getGenerics();
+                JavaType[] argTypes = new JavaType[generics.length];
+                for (int i = 0; i < generics.length; i++) {
+                    argTypes[i] = toJavaType(generics[i], typeFactory, visiting);
+                }
+                return typeFactory.constructParametricType(resolved, argTypes);
+            }
+            return typeFactory.constructType(resolved);
+        } finally {
+            if (currentType != null) {
+                visiting.remove(currentType);
+            }
         }
-        return typeFactory.constructType(resolved);
     }
 }

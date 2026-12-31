@@ -12,9 +12,12 @@ import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 import javax.net.ssl.KeyManager;
@@ -133,14 +136,17 @@ public class NatsConnectionFactory {
             return connector.connect(options);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
+            String safeCauseMessage = sanitizeCredentials(ex.getMessage());
             throw new NatsConnectionException(
-                    "连接 NATS 服务时线程被中断，servers=" + sanitizeServers(properties.getServers()), ex);
+                    "连接 NATS 服务时线程被中断，servers=" + sanitizeServers(properties.getServers())
+                            + (safeCauseMessage != null ? ": " + safeCauseMessage : ""),
+                    sanitizeCause(ex));
         } catch (IOException | RuntimeException ex) {
             String safeCauseMessage = sanitizeCredentials(ex.getMessage());
             throw new NatsConnectionException(
                     "连接 NATS 服务失败，servers=" + sanitizeServers(properties.getServers())
                             + (safeCauseMessage != null ? ": " + safeCauseMessage : ""),
-                    ex);
+                    sanitizeCause(ex));
         }
     }
 
@@ -324,6 +330,68 @@ public class NatsConnectionFactory {
             return text;
         }
         return URI_USERINFO_PATTERN.matcher(text).replaceAll("$1***@");
+    }
+
+    /**
+     * 防止异常链（含 cause 与 suppressed）在完整堆栈打印时泄露 URI 内嵌账密或 Token。
+     * 若整条异常链均不含凭据，则直接返回原异常，零开销保留原始类型与上下文。
+     */
+    @Nullable
+    private static Throwable sanitizeCause(@Nullable Throwable ex) {
+        if (ex == null || !containsEmbeddedCredentials(ex, Collections.newSetFromMap(new IdentityHashMap<>()))) {
+            return ex;
+        }
+        return cloneSanitizedThrowable(ex, Collections.newSetFromMap(new IdentityHashMap<>()));
+    }
+
+    private static boolean containsEmbeddedCredentials(Throwable ex, Set<Throwable> visited) {
+        if (!visited.add(ex)) {
+            return false;
+        }
+        String message = ex.getMessage();
+        if (message != null && message.contains("@") && URI_USERINFO_PATTERN.matcher(message).find()) {
+            return true;
+        }
+        if (ex.getCause() != null && containsEmbeddedCredentials(ex.getCause(), visited)) {
+            return true;
+        }
+        for (Throwable suppressed : ex.getSuppressed()) {
+            if (containsEmbeddedCredentials(suppressed, visited)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Throwable cloneSanitizedThrowable(Throwable ex, Set<Throwable> visited) {
+        if (!visited.add(ex)) {
+            return new RuntimeException(ex.getClass().getName() + " (cyclic reference)");
+        }
+        String safeMessage = sanitizeCredentials(ex.getMessage());
+        Throwable sanitizedCause = ex.getCause() != null
+                ? cloneSanitizedThrowable(ex.getCause(), visited)
+                : null;
+
+        Throwable sanitized;
+        if (ex instanceof IOException) {
+            sanitized = new IOException(safeMessage, sanitizedCause);
+        } else if (ex instanceof InterruptedException) {
+            InterruptedException interrupted = new InterruptedException(safeMessage);
+            if (sanitizedCause != null) {
+                interrupted.initCause(sanitizedCause);
+            }
+            sanitized = interrupted;
+        } else {
+            String prefixedMessage = safeMessage != null
+                    ? ex.getClass().getName() + ": " + safeMessage
+                    : ex.getClass().getName();
+            sanitized = new RuntimeException(prefixedMessage, sanitizedCause);
+        }
+        sanitized.setStackTrace(ex.getStackTrace());
+        for (Throwable suppressed : ex.getSuppressed()) {
+            sanitized.addSuppressed(cloneSanitizedThrowable(suppressed, visited));
+        }
+        return sanitized;
     }
 
     @Nullable

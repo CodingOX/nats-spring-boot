@@ -58,22 +58,28 @@ public class NatsAutoConfiguration {
 
     /**
      * 仅在容器缺少外部 {@link Connection} Bean 时激活，保证 Starter 只拥有并关闭自己创建的连接。
+     * <p>
+     * 由 {@link NatsConnectionLifecycle} 自身创建并托管连接，再由 {@code natsConnection} 暴露同一实例：
+     * 即使后续依赖 {@link Connection} 的业务 Bean 在上下文启动期间失败，
+     * 已注册的 {@link NatsConnectionLifecycle} 仍会在容器清理阶段执行 {@code destroy()}，避免连接泄漏。
      */
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnMissingBean(Connection.class)
     static class StarterManagedConnectionConfiguration {
 
-        @Bean(destroyMethod = "")
-        Connection natsConnection(NatsConnectionFactory connectionFactory) {
-            return connectionFactory.createConnection();
-        }
-
         @Bean
-        NatsConnectionLifecycle natsConnectionLifecycle(Connection natsConnection, NatsProperties properties) {
+        NatsConnectionLifecycle natsConnectionLifecycle(
+                NatsConnectionFactory connectionFactory,
+                NatsProperties properties) {
             return new NatsConnectionLifecycle(
-                    natsConnection,
+                    connectionFactory.createConnection(),
                     properties.getShutdown().getDrainTimeout(),
                     true);
+        }
+
+        @Bean(destroyMethod = "")
+        Connection natsConnection(NatsConnectionLifecycle natsConnectionLifecycle) {
+            return natsConnectionLifecycle.getConnection();
         }
     }
 }
