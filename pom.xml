@@ -12,6 +12,15 @@
     <name>NATS Spring Boot Parent</name>
     <description>Spring Boot integration for NATS Core and JetStream</description>
 
+    <licenses>
+        <license>
+            <name>MIT + No Capture License (MITNC-1.1)</name>
+            <url>https://github.com/CodingOX/nats-spring-boot/blob/main/LICENSE</url>
+            <distribution>repo</distribution>
+            <comments>SPDX-License-Identifier: LicenseRef-MITNC-1.1 (Source-Available)</comments>
+        </license>
+    </licenses>
+
     <modules>
         <module>nats-spring-boot-autoconfigure</module>
         <module>nats-spring-boot-starter</module>
