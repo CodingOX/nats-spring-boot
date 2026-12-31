@@ -227,6 +227,45 @@ class NatsCoreListenerAutoConfigurationTest {
                 });
     }
 
+    @Test
+    void shouldValidateApplicationNameOnlyWhenResponderFallsBackToIt() {
+        Connection conn = mockConnection();
+
+        // 1) 含空格的 spring.application.name 且仅声明 @NatsListener → 正常启动
+        contextRunner
+                .withPropertyValues("spring.application.name=Order Service")
+                .withBean("externalConnection", Connection.class, () -> conn, bd -> bd.setDestroyMethodName(""))
+                .withBean("listenerOnly", ListenerOnlyBean.class)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(NatsListenerEndpointRegistry.class).getListenerIds())
+                            .containsExactly("listener-only");
+                });
+
+        // 2) 非 ASCII spring.application.name 且 @NatsResponder 均显式指定 queueGroup / NO_QUEUE_GROUP → 正常启动
+        contextRunner
+                .withPropertyValues("spring.application.name=订单服务")
+                .withBean("externalConnection", Connection.class, () -> conn, bd -> bd.setDestroyMethodName(""))
+                .withBean("explicitGroupResp", ExplicitQueueGroupRespondersBean.class)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(NatsListenerEndpointRegistry.class).getListenerIds())
+                            .containsExactlyInAnyOrder("explicit-group-resp", "disabled-group-resp");
+                });
+
+        // 3) 非 ASCII spring.application.name 且 @NatsResponder 需回退默认值 → Fail-Fast 报错含 spring.application.name
+        contextRunner
+                .withPropertyValues("spring.application.name=订单服务")
+                .withBean("externalConnection", Connection.class, () -> conn, bd -> bd.setDestroyMethodName(""))
+                .withBean("fallbackResp", ResponderWithoutAppNameBean.class)
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .isInstanceOf(NatsConfigurationException.class)
+                            .hasMessageContaining("spring.application.name");
+                });
+    }
+
     private void assertStartupConfigError(Connection conn, Class<?> beanClass, String expectedHint) {
         contextRunner
                 .withPropertyValues("spring.application.name=test-svc")
@@ -298,6 +337,24 @@ class NatsCoreListenerAutoConfigurationTest {
     static class ResponderWithoutAppNameBean {
         @NatsResponder(subject = "rpc.missing.group")
         String reply(String body) {
+            return body;
+        }
+    }
+
+    static class ListenerOnlyBean {
+        @NatsListener(id = "listener-only", subject = "events.only")
+        void onEvent(String body) {
+        }
+    }
+
+    static class ExplicitQueueGroupRespondersBean {
+        @NatsResponder(id = "explicit-group-resp", subject = "rpc.explicit", queueGroup = "order-workers")
+        String replyExplicit(String body) {
+            return body;
+        }
+
+        @NatsResponder(id = "disabled-group-resp", subject = "rpc.disabled", queueGroup = NatsResponder.NO_QUEUE_GROUP)
+        String replyDisabled(String body) {
             return body;
         }
     }

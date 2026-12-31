@@ -28,6 +28,13 @@ public interface ManagedListenerContainer {
     boolean isRunning();
 
     /**
+     * 返回当前容器是否正处于优雅停机排水状态。
+     */
+    default boolean isStopping() {
+        return false;
+    }
+
+    /**
      * 启动监听容器（实现须保证幂等）。
      */
     void start();

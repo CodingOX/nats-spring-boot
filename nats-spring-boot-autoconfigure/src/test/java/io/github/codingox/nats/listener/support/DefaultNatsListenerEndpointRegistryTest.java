@@ -147,6 +147,70 @@ class DefaultNatsListenerEndpointRegistryTest {
                 .hasMessageContaining("destroyed");
     }
 
+    @Test
+    void shouldReportRunningAndWaitForStoppingContainerInStopAll() throws Exception {
+        DefaultNatsListenerEndpointRegistry registry = new DefaultNatsListenerEndpointRegistry(Duration.ofSeconds(2));
+        io.nats.client.Connection connection = org.mockito.Mockito.mock(io.nats.client.Connection.class);
+        io.nats.client.Dispatcher dispatcher = org.mockito.Mockito.mock(io.nats.client.Dispatcher.class);
+        CountDownLatch closeEntered = new CountDownLatch(1);
+        CountDownLatch allowCloseReturn = new CountDownLatch(1);
+        org.mockito.Mockito.when(connection.createDispatcher(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(dispatcher);
+        org.mockito.Mockito.doAnswer(inv -> {
+            closeEntered.countDown();
+            allowCloseReturn.await(2, TimeUnit.SECONDS);
+            return null;
+        }).when(connection).closeDispatcher(dispatcher);
+
+        class NoopHandler {
+            void onMessage(String body) {
+            }
+        }
+        NoopHandler handler = new NoopHandler();
+        NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                handler, NoopHandler.class.getDeclaredMethod("onMessage", String.class), NoopHandler.class,
+                ListenerInvocationMode.CORE_LISTENER,
+                new io.github.codingox.nats.codec.JacksonNatsMessageCodec(new com.fasterxml.jackson.databind.ObjectMapper()),
+                s -> s);
+        io.github.codingox.nats.core.CoreNatsListenerContainer container =
+                new io.github.codingox.nats.core.CoreNatsListenerContainer(
+                        "draining", "evt.drain", null, ListenerInvocationMode.CORE_LISTENER,
+                        true, 1, 4, null, Duration.ofSeconds(2),
+                        connection, invoker, null, registry.getSharedTimer());
+
+        registry.registerContainer(container);
+        registry.start();
+        assertThat(registry.isRunning("draining")).isTrue();
+        assertThat(registry.isRunning()).isTrue();
+
+        CountDownLatch firstStopDone = new CountDownLatch(1);
+        Thread.ofVirtual().start(() -> {
+            container.stop(Duration.ofSeconds(2));
+            firstStopDone.countDown();
+        });
+        assertThat(closeEntered.await(2, TimeUnit.SECONDS)).isTrue();
+        // 此时容器已进入 STOPPING（isRunning()==false 且正在 closeDispatcher/排水）
+        assertThat(registry.isRunning("draining")).isFalse();
+
+        boolean registryRunningWhileStopping = registry.isRunning();
+
+        CountDownLatch stopAllDone = new CountDownLatch(1);
+        Thread.ofVirtual().start(() -> {
+            registry.stopAll();
+            stopAllDone.countDown();
+        });
+        boolean stopAllReturnedEarly = stopAllDone.await(120, TimeUnit.MILLISECONDS);
+
+        allowCloseReturn.countDown();
+        assertThat(firstStopDone.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(stopAllDone.await(2, TimeUnit.SECONDS)).isTrue();
+
+        assertThat(registryRunningWhileStopping).isTrue();
+        assertThat(stopAllReturnedEarly).isFalse();
+        assertThat(registry.isRunning()).isFalse();
+        registry.destroy();
+    }
+
     private static ManagedListenerContainer createBarrierContainer(
             String id,
             CountDownLatch bothStopping,

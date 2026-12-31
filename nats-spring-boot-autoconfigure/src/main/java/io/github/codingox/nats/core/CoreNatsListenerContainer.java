@@ -157,8 +157,12 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
     }
 
     @Override
+    public boolean isStopping() {
+        return state == State.STOPPING;
+    }
+
+    @Override
     public void start() {
-        Session session;
         lifecycleLock.lock();
         try {
             if (state == State.RUNNING) {
@@ -167,52 +171,45 @@ public class CoreNatsListenerContainer implements ManagedListenerContainer {
             if (state == State.STOPPING) {
                 throw new IllegalStateException("Cannot start NATS listener '" + id + "' while stopping");
             }
-            session = new Session(concurrency, maxPendingTasks, id);
-            this.activeSession = session;
-            this.state = State.RUNNING;
-        } finally {
-            lifecycleLock.unlock();
-        }
-
-        try {
             if (connection.getStatus() == Connection.Status.CLOSED) {
                 throw new NatsConnectionException(
                         "Cannot start NATS listener '" + id + "': NATS connection is closed");
             }
-            Dispatcher dispatcher = connection.createDispatcher(msg -> onMessage(session, msg));
-            session.dispatcher = dispatcher;
-            if (queueGroup != null) {
-                dispatcher.subscribe(subject, queueGroup);
-            } else {
-                dispatcher.subscribe(subject);
-            }
-            log.info("已启动 Core NATS " + (isResponder() ? "Responder" : "Listener")
-                    + " 容器 [id=" + id + ", subject=" + subject
-                    + (queueGroup != null ? ", queueGroup=" + queueGroup : "")
-                    + ", concurrency=" + concurrency + ", maxPendingTasks=" + maxPendingTasks + "]");
-        } catch (RuntimeException ex) {
-            Dispatcher createdDispatcher = session.dispatcher;
-            if (createdDispatcher != null) {
-                try {
-                    connection.closeDispatcher(createdDispatcher);
-                } catch (RuntimeException closeEx) {
-                    log.warn("启动失败后清理 Core NATS Dispatcher 异常 [id=" + id + "]", closeEx);
-                }
-            }
-            lifecycleLock.lock();
+            // 将 Dispatcher 创建与订阅完整保留在 lifecycleLock 内，消除与并发 stop() 之间的孤儿 Dispatcher 竞态
+            Session session = new Session(concurrency, maxPendingTasks, id);
             try {
-                session.accepting.set(false);
-                if (this.activeSession == session) {
-                    this.activeSession = null;
+                Dispatcher dispatcher = connection.createDispatcher(msg -> onMessage(session, msg));
+                session.dispatcher = dispatcher;
+                if (queueGroup != null) {
+                    dispatcher.subscribe(subject, queueGroup);
+                } else {
+                    dispatcher.subscribe(subject);
                 }
+                this.activeSession = session;
+                this.state = State.RUNNING;
+            } catch (RuntimeException ex) {
+                session.accepting.set(false);
+                Dispatcher createdDispatcher = session.dispatcher;
+                if (createdDispatcher != null) {
+                    try {
+                        connection.closeDispatcher(createdDispatcher);
+                    } catch (RuntimeException closeEx) {
+                        log.warn("启动失败后清理 Core NATS Dispatcher 异常 [id=" + id + "]", closeEx);
+                    }
+                }
+                session.executor.shutdownNow();
+                this.activeSession = null;
                 this.state = State.STOPPED;
                 idleCondition.signalAll();
-            } finally {
-                lifecycleLock.unlock();
+                throw ex;
             }
-            session.executor.shutdownNow();
-            throw ex;
+        } finally {
+            lifecycleLock.unlock();
         }
+        log.info("已启动 Core NATS " + (isResponder() ? "Responder" : "Listener")
+                + " 容器 [id=" + id + ", subject=" + subject
+                + (queueGroup != null ? ", queueGroup=" + queueGroup : "")
+                + ", concurrency=" + concurrency + ", maxPendingTasks=" + maxPendingTasks + "]");
     }
 
     @Override

@@ -685,6 +685,61 @@ class CoreNatsListenerContainerTest {
         listenerContainer.stop(Duration.ofSeconds(1));
     }
 
+    @Test
+    void shouldNotLeakDispatcherWhenStopRacesWithStartCreateDispatcher() throws Exception {
+        CountDownLatch createEntered = new CountDownLatch(1);
+        CountDownLatch allowCreateReturn = new CountDownLatch(1);
+        CountDownLatch startFinished = new CountDownLatch(1);
+        CountDownLatch stopFinished = new CountDownLatch(1);
+
+        when(connection.createDispatcher(any(MessageHandler.class))).thenAnswer(inv -> {
+            handlerRef.set(inv.getArgument(0));
+            createEntered.countDown();
+            allowCreateReturn.await(2, TimeUnit.SECONDS);
+            return dispatcher;
+        });
+
+        class Handler {
+            String handle(String req) {
+                return req;
+            }
+        }
+        Handler handler = new Handler();
+        NatsListenerMethodInvoker invoker = new NatsListenerMethodInvoker(
+                handler, findMethod(Handler.class, "handle"), Handler.class,
+                ListenerInvocationMode.CORE_RESPONDER, codec, s -> s);
+        ResponderReplyWriter replyWriter = new ResponderReplyWriter(
+                connection, codec, new DefaultResponderErrorHandler(false));
+
+        CoreNatsListenerContainer container = new CoreNatsListenerContainer(
+                "start-stop-race", "rpc.race-start", null, ListenerInvocationMode.CORE_RESPONDER,
+                true, 1, 4, null, Duration.ofSeconds(2),
+                connection, invoker, replyWriter, timer);
+
+        Thread startThread = Thread.ofVirtual().start(() -> {
+            container.start();
+            startFinished.countDown();
+        });
+        assertThat(createEntered.await(2, TimeUnit.SECONDS)).isTrue();
+
+        Thread stopThread = Thread.ofVirtual().start(() -> {
+            container.stop(Duration.ofSeconds(2));
+            stopFinished.countDown();
+        });
+
+        // 在 createDispatcher 尚未返回前，stop() 不得跳过 closeDispatcher 提前结束
+        boolean stoppedEarly = stopFinished.await(120, TimeUnit.MILLISECONDS);
+        allowCreateReturn.countDown();
+        assertThat(startFinished.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(stopFinished.await(2, TimeUnit.SECONDS)).isTrue();
+        startThread.join(2000);
+        stopThread.join(2000);
+
+        assertThat(stoppedEarly).isFalse();
+        assertThat(container.isRunning()).isFalse();
+        verify(connection).closeDispatcher(dispatcher);
+    }
+
     private static Message mockMessage(String subject, String replyTo, String payload) {
         Message msg = mock(Message.class);
         when(msg.getSubject()).thenReturn(subject);

@@ -184,7 +184,7 @@ public class NatsCoreListenerAnnotationBeanPostProcessor
         Duration asyncTimeout = properties.getCore().getAsyncTimeout();
         int maxPendingTasks = properties.getCore().getMaxPendingTasks();
         int defaultConcurrency = properties.getCore().getDefaultConcurrency();
-        String defaultResponderGroup = resolveDefaultResponderQueueGroup(properties, environment);
+        String defaultResponderGroup = resolveConfiguredDefaultResponderQueueGroup(properties);
         UnaryOperator<String> headerValueResolver = this::resolveHeaderPlaceholder;
         Map<String, Integer> generatedIdSeq = new HashMap<>();
 
@@ -196,7 +196,7 @@ public class NatsCoreListenerAnnotationBeanPostProcessor
             } else {
                 registerCoreResponder(candidate, candidate.annotations().responder(), connection, codec,
                         replyWriter, registry, stopTimeout, asyncTimeout, maxPendingTasks, defaultConcurrency,
-                        defaultResponderGroup, headerValueResolver, generatedIdSeq);
+                        defaultResponderGroup, environment, headerValueResolver, generatedIdSeq);
             }
         }
     }
@@ -243,11 +243,12 @@ public class NatsCoreListenerAnnotationBeanPostProcessor
             int maxPendingTasks,
             int defaultConcurrency,
             @Nullable String defaultResponderGroup,
+            Environment environment,
             UnaryOperator<String> headerValueResolver,
             Map<String, Integer> generatedIdSeq) {
         String label = formatMethodLabel(candidate);
         String subject = resolveRequiredSubject(ann.subject(), label);
-        String queueGroup = resolveResponderQueueGroup(ann.queueGroup(), defaultResponderGroup, label);
+        String queueGroup = resolveResponderQueueGroup(ann.queueGroup(), defaultResponderGroup, environment, label);
         int concurrency = resolveConcurrency(ann.concurrency(), defaultConcurrency, label);
         boolean autoStartup = resolveAutoStartup(ann.autoStartup(), label);
         String id = resolveListenerId(ann.id(), candidate, generatedIdSeq, label);
@@ -280,14 +281,10 @@ public class NatsCoreListenerAnnotationBeanPostProcessor
     }
 
     @Nullable
-    private String resolveDefaultResponderQueueGroup(NatsProperties properties, Environment environment) {
+    private String resolveConfiguredDefaultResponderQueueGroup(NatsProperties properties) {
         String configured = properties.getCore().getDefaultResponderQueueGroup();
         if (StringUtils.hasText(configured)) {
             return validateQueueGroup(configured.trim(), "nats.core.default-responder-queue-group");
-        }
-        String appName = environment.getProperty("spring.application.name");
-        if (StringUtils.hasText(appName)) {
-            return validateQueueGroup(appName.trim(), "spring.application.name");
         }
         return null;
     }
@@ -317,7 +314,11 @@ public class NatsCoreListenerAnnotationBeanPostProcessor
     }
 
     @Nullable
-    private String resolveResponderQueueGroup(String raw, @Nullable String defaultGroup, String label) {
+    private String resolveResponderQueueGroup(
+            String raw,
+            @Nullable String configuredDefaultGroup,
+            Environment environment,
+            String label) {
         String resolved = StringUtils.hasText(raw) ? resolveToString(raw, "queueGroup", label) : "";
         if (StringUtils.hasText(resolved)) {
             String trimmed = resolved.trim();
@@ -326,8 +327,13 @@ public class NatsCoreListenerAnnotationBeanPostProcessor
             }
             return validateQueueGroup(trimmed, label + " queueGroup");
         }
-        if (defaultGroup != null) {
-            return defaultGroup;
+        if (configuredDefaultGroup != null) {
+            return configuredDefaultGroup;
+        }
+        // 仅当 @NatsResponder 真正回退使用 spring.application.name 作为默认 queueGroup 时才执行字符合法性校验
+        String appName = environment.getProperty("spring.application.name");
+        if (StringUtils.hasText(appName)) {
+            return validateQueueGroup(appName.trim(), "spring.application.name");
         }
         throw new NatsConfigurationException(
                 label + " requires a queueGroup: configure spring.application.name, "

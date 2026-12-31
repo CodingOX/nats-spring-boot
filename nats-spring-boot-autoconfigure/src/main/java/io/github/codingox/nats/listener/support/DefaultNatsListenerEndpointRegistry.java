@@ -168,24 +168,25 @@ public class DefaultNatsListenerEndpointRegistry
 
     @Override
     public void stopAll() {
-        List<ManagedListenerContainer> runningContainers = new ArrayList<>();
+        List<ManagedListenerContainer> activeContainers = new ArrayList<>();
         for (ManagedListenerContainer container : snapshotContainers()) {
-            if (container.isRunning()) {
-                runningContainers.add(container);
+            // 同时纳入 STOPPING 状态的容器，确保 stopAll() 阻塞等待正在排水的停机流程收尾
+            if (container.isRunning() || container.isStopping()) {
+                activeContainers.add(container);
             }
         }
-        if (runningContainers.isEmpty()) {
+        if (activeContainers.isEmpty()) {
             return;
         }
-        if (runningContainers.size() == 1) {
-            stopSafely(runningContainers.getFirst(), stopTimeout);
+        if (activeContainers.size() == 1) {
+            stopSafely(activeContainers.getFirst(), stopTimeout);
             return;
         }
 
         // 多容器并发停机并共享同一截止时间，避免 N * stopTimeout 串行累加拖长停机窗口
         long deadlineNanos = System.nanoTime() + stopTimeout.toNanos();
-        List<Thread> workers = new ArrayList<>(runningContainers.size());
-        for (ManagedListenerContainer container : runningContainers) {
+        List<Thread> workers = new ArrayList<>(activeContainers.size());
+        for (ManagedListenerContainer container : activeContainers) {
             Thread worker = Thread.ofVirtual()
                     .name("nats-stop-" + container.getId())
                     .start(() -> {
@@ -215,7 +216,8 @@ public class DefaultNatsListenerEndpointRegistry
     @Override
     public boolean isRunning() {
         for (ManagedListenerContainer container : snapshotContainers()) {
-            if (container.isRunning()) {
+            // 任意容器仍在运行或排水中均视作整体活跃，避免 Spring 提前跳过 stop() 或下游抢先关闭连接
+            if (container.isRunning() || container.isStopping()) {
                 return true;
             }
         }
